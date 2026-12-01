@@ -24,12 +24,13 @@
 
 import './style.css'
 
-import { FACES } from 'face-mesh-face-geometry/geometry'
+import { FACES, CANONICAL } from 'face-mesh-face-geometry/geometry'
 
 import { Capture, imageFileToCanvas, WORK_WIDTH, WORK_HEIGHT } from './capture.js'
 import {
   FaceModel,
   getFaceOvalIndices,
+  getFaceRegions,
   faceYaw,
   swapOpacityForPose,
   EXPRESSION_CONTOURS,
@@ -45,6 +46,13 @@ import {
   showMask,
   applyMaskToAlpha,
 } from './vision/opencv.js'
+import {
+  faceFrame,
+  toCanonical,
+  fromCanonical,
+  morphIdentity,
+  visibleTriangles,
+} from './vision/faceFrame.js'
 import { Stage } from './scene/scene.js'
 import { FaceSwapMesh } from './scene/faceMesh.js'
 import { createGUI, createStats, setStatus, setMetrics, drawToDebug } from './ui.js'
@@ -57,6 +65,8 @@ const TRACKING_GRACE_MS = 120
 
 const params = {
   ...pdiDefaults,
+  /** 0 = o proprio rosto; 1 = as proporcoes do alvo com a sua expressao. */
+  identityMorph: 1.0,
   depthScale: 1.0,
   smoothing: 0.55,
   wireframe: false,
@@ -76,8 +86,12 @@ const state = {
   lastInferenceFrame: 0,
   lastTrackedAt: null,
   tracking: 'aguardando vídeo',
-  /** @type {{imageData:ImageData, points:any[], yaw:number, lastTextureFrame:number|null}|null} */
+  /** @type {{imageData:ImageData, points:any[], yaw:number, lastTextureFrame:number|null, canonShape:Float32Array, canonNeutral:Float32Array|null}|null} */
   target: null,
+  /** Ultimos landmarks do usuario: viram o "neutro" ao capturar um alvo. */
+  lastPoints: null,
+  /** Triangulos deixados de fora por nao aparecerem na foto do alvo. */
+  hiddenTriangles: 0,
   targetRequest: 0,
 }
 
@@ -128,6 +142,14 @@ let stage
 let faceMesh
 /** @type {number[]} */
 let ovalIndices = []
+/** @type {{leftEye:number[], rightEye:number[], lips:number[]}} */
+let faceRegions = { leftEye: [], rightEye: [], lips: [] }
+
+// Buffers reaproveitados a cada quadro: 468 pontos reconstruidos por frame
+// alocariam muito lixo a 60 FPS.
+let canonLive = null
+let canonShape = null
+let posedPoints = null
 let stats
 
 /* ------------------------------------------------------------------ *
@@ -139,6 +161,7 @@ async function init() {
     setStatus('Carregando OpenCV.js e TensorFlow.js…')
     await Promise.all([loadOpenCV(), model.load()])
     ovalIndices = getFaceOvalIndices()
+    faceRegions = getFaceRegions()
 
     // A cena e montada ANTES de pedir a camera. Se a permissao for negada ou
     // o computador nao tiver webcam, a aplicacao continua de pe e pode ser
@@ -265,8 +288,12 @@ async function processFrame() {
 
       faceMesh.depthScale = params.depthScale
       faceMesh.smoothing = params.smoothing
-      faceMesh.updateGeometry(points)
+      // A malha recebe a forma do alvo; a mascara de mistura continua no
+      // espaco da webcam, por isso os dois conjuntos de pontos.
+      faceMesh.updateGeometry(geometryPoints(points), points)
       faceMesh.setVisible(true)
+      // Guardado para virar o "neutro" do usuario na proxima captura de alvo.
+      state.lastPoints = points
       state.lastTrackedAt = performance.now()
       state.tracking = 'rastreando'
     } finally {
@@ -376,6 +403,30 @@ function drawLandmarks(canvas, source, points) {
   }
 }
 
+/**
+ * Pontos que definem a GEOMETRIA da malha neste quadro.
+ *
+ * Sem alvo, ou com o controle em zero, e o proprio rosto do usuario. Com um
+ * alvo, e a forma DELE na pose atual do usuario — que e o que faz a troca
+ * parecer a outra pessoa, e nao o usuario de mascara.
+ */
+function geometryPoints(points) {
+  const target = state.target
+  if (!target || params.identityMorph <= 0) return points
+
+  const frame = faceFrame(points, faceRegions)
+  canonLive = toCanonical(points, frame, canonLive)
+  canonShape = morphIdentity(
+    canonLive,
+    target.canonShape,
+    target.canonNeutral,
+    params.identityMorph,
+    canonShape
+  )
+  posedPoints = fromCanonical(canonShape, frame, posedPoints)
+  return posedPoints
+}
+
 function applyLighting(imageData, sourceMask) {
   const light = estimateLighting(imageData, sourceMask)
   stage.applyEstimatedLighting(light, {
@@ -452,7 +503,28 @@ async function setTarget(canvas, origin) {
   const imageData = canvas.getContext('2d', { willReadFrequently: true })
     .getImageData(0, 0, WORK_WIDTH, WORK_HEIGHT)
 
-  state.target = { imageData, points, yaw: faceYaw(points), lastTextureFrame: null }
+  // A forma do alvo e o neutro do usuario sao medidos uma vez, aqui. O que o
+  // usuario estiver fazendo agora vira a referencia de "sem expressao".
+  const canonTargetShape = toCanonical(points, faceFrame(points, faceRegions))
+  const canonNeutral = state.lastPoints
+    ? toCanonical(state.lastPoints, faceFrame(state.lastPoints, faceRegions))
+    : null
+
+  // A foto so mostra um lado do rosto. Os triangulos ocultos nela ficam de
+  // fora da malha: desenhados, receberiam a textura espelhada do lado
+  // visivel — e e isso que aparece como faixas rasgadas.
+  const visible = visibleTriangles(FACES, points)
+  faceMesh.setIndices(visible)
+  state.hiddenTriangles = (FACES.length - visible.length) / 3
+
+  state.target = {
+    imageData,
+    points,
+    yaw: faceYaw(points),
+    lastTextureFrame: null,
+    canonShape: canonTargetShape,
+    canonNeutral,
+  }
 
   drawLandmarks(dbgTarget, canvas, points)
   btnClear.disabled = false
@@ -460,6 +532,9 @@ async function setTarget(canvas, origin) {
 }
 
 function clearTarget() {
+  // De volta a topologia completa: no espelho todo triangulo tem textura.
+  faceMesh.setIndices(FACES)
+  state.hiddenTriangles = 0
   state.targetRequest++
   state.target = null
   btnClear.disabled = true
@@ -532,8 +607,111 @@ async function initSelfTest() {
   }
 }
 
-if (new URLSearchParams(location.search).has('selftest')) {
+/* ------------------------------------------------------------------ *
+ *  Demonstracao da troca (?demo)                                       *
+ * ------------------------------------------------------------------ */
+
+/**
+ * Roda o caminho completo da troca de rostos SEM webcam, usando o modelo
+ * canonico de rosto que acompanha a tabela de topologia.
+ *
+ * Existe porque o unico jeito de validar a troca era pedir a alguem que
+ * ficasse na frente da camera e mandasse um print. Aqui o "alvo" e o rosto
+ * canonico de frente e o "usuario" e o mesmo rosto girando — passando pela
+ * mesma funcao que o app usa de verdade.
+ *
+ * A textura e o xadrez de orientacao: se algum triangulo for desenhado com a
+ * textura invertida, as letras aparecem embaralhadas ou esticadas. Rosto
+ * limpo e xadrez legivel em todos os angulos significa que a troca esta
+ * geometricamente correta.
+ */
+async function initSwapDemo() {
+  try {
+    setStatus('Montando a demonstração da troca…')
+    const mod = await import('./selftest.js')
+    const regions = getFaceRegions()
+
+    let span = 0
+    for (const [, y] of CANONICAL) span = Math.max(span, Math.abs(y))
+    const unit = (WORK_HEIGHT * 0.38) / span
+
+    /** O rosto canonico projetado como uma foto, girado e reproporcionado. */
+    const shot = (degrees, wide = 1, tall = 1) => {
+      const r = (degrees * Math.PI) / 180
+      const cos = Math.cos(r)
+      const sin = Math.sin(r)
+      return CANONICAL.map(([x0, y0, z]) => {
+        const x = x0 * wide
+        const y = y0 * tall
+        return {
+          x: WORK_WIDTH / 2 + (x * cos - z * sin) * unit,
+          y: WORK_HEIGHT / 2 - y * unit,
+          z: (x * sin + z * cos) * unit,
+        }
+      })
+    }
+
+    // Alvo: rosto frontal, mais largo e mais baixo — outra pessoa.
+    const target = shot(0, 1.3, 0.88)
+    const texture = mod.orientationTexture()
+
+    stage = new Stage(appEl, texture)
+    stage.backdrop.visible = false
+    faceMesh = new FaceSwapMesh(WORK_WIDTH, WORK_HEIGHT, NUM_LANDMARKS)
+    faceMesh.worldScale = stage.unitsPerPixel
+    faceMesh.setTexture(texture)
+    faceMesh.setUV(target)
+    faceMesh.addTo(stage.scene)
+    faceMesh.setInspectionMode(true)
+    faceMesh.smoothing = 0
+    faceMesh.setVisible(true)
+    faceMesh.markTextureDirty()
+
+    const visible = visibleTriangles(FACES, target)
+    faceMesh.setIndices(visible)
+    const canonTarget = toCanonical(target, faceFrame(target, regions))
+
+    stats = createStats()
+    const started = performance.now()
+    stage.renderer.setAnimationLoop(() => {
+      stats.begin()
+      // Varre de -35 a +35 graus, como alguem virando a cabeca.
+      const turn = Math.sin((performance.now() - started) / 1400) * 35
+      const live = shot(turn)
+      const frame = faceFrame(live, regions)
+      const canonLive = toCanonical(live, frame)
+      const shape = morphIdentity(canonLive, canonTarget, canonLive, params.identityMorph)
+      faceMesh.updateGeometry(fromCanonical(shape, frame), live)
+      setMetrics(
+        `giro ${turn.toFixed(0)}° · ${visible.length / 3}/${FACES.length / 3} triângulos · ` +
+          `identidade ${params.identityMorph.toFixed(2)}`
+      )
+      stage.render()
+      stats.end()
+    })
+
+    createGUI(params, {
+      onWireframe: (v) => faceMesh.setWireframeVisible(v),
+      onInspect3D: () => {},
+      onBackdrop: () => {},
+      onDebug: () => {},
+    })
+
+    setStatus(
+      'Demonstração da troca: forma do alvo na pose do usuário. ' +
+        'Xadrez legível em todos os ângulos = sem rasgo.'
+    )
+  } catch (err) {
+    console.error(err)
+    setStatus(`Demonstração falhou: ${err?.message ?? err}`, true)
+  }
+}
+
+const route = new URLSearchParams(location.search)
+if (route.has('selftest')) {
   initSelfTest()
+} else if (route.has('demo')) {
+  initSwapDemo()
 } else {
   init()
 }

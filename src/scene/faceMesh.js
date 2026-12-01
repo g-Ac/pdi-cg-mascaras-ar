@@ -152,9 +152,13 @@ export class FaceSwapMesh {
    *
    * Suaviza a profundidade sem atrasar a posição x/y em relação ao vídeo.
    *
-   * @param {{x:number,y:number,z:number}[]} points
+   * @param {{x:number,y:number,z:number}[]} points posicoes dos vertices
+   * @param {{x:number,y:number}[]} webcamPoints pontos no espaco da webcam,
+   *        para o canal uv1 da mascara de mistura. Quando a geometria passa a
+   *        ser a do rosto-alvo, ela nao esta mais no espaco da webcam — mas a
+   *        mascara continua precisando estar.
    */
-  updateGeometry(points) {
+  updateGeometry(points, webcamPoints = points) {
     const s = this.worldScale
     const cx = this.width / 2
     const cy = this.height / 2
@@ -174,7 +178,8 @@ export class FaceSwapMesh {
       this.positions[o] = x
       this.positions[o + 1] = y
       this.positions[o + 2] = this.smoothedDepth[i] * s * this.depthScale
-      blendUV.setXY(i, p.x / this.width, 1 - p.y / this.height)
+      const w = webcamPoints[i]
+      blendUV.setXY(i, w.x / this.width, 1 - w.y / this.height)
     }
 
     this.hasPrevious = true

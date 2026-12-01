@@ -145,10 +145,10 @@ export function buildSwapBlendMask(points, ovalIndices, width, height, feather, 
   }
 }
 
-/** Abre espaço para os olhos e o interior da boca do quadro ao vivo. */
+/** Preserva os traços da webcam e faz a transição na pele ao redor. */
 function preserveExpressionRegions(mask, points, expressions, faceSize) {
   const excluded = cv.Mat.zeros(mask.rows, mask.cols, cv.CV_8UC1)
-  let kernel
+  const distances = new cv.Mat()
   try {
     for (const indices of expressions) {
       const flat = contourCoordinates(points, indices)
@@ -161,14 +161,22 @@ function preserveExpressionRegions(mask, points, expressions, faceSize) {
       }
     }
 
-    const radius = Math.max(1, Math.round(faceSize * 0.018))
-    const size = radius * 2 + 1
-    kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(size, size))
-    cv.dilate(excluded, excluded, kernel)
-    cv.GaussianBlur(excluded, excluded, new cv.Size(size, size), 0)
-    cv.subtract(mask, excluded, mask)
+    cv.bitwise_not(excluded, excluded)
+    cv.distanceTransform(excluded, distances, cv.DIST_L2, cv.DIST_MASK_5, cv.CV_32F)
+
+    // A margem mantém a textura do alvo longe dos cantos e das pálpebras.
+    const margin = Math.max(1.5, faceSize * 0.023)
+    const feather = Math.max(2, faceSize * 0.035)
+    const fadeEnd = margin + feather
+    const alpha = mask.data
+    const distance = distances.data32F
+    for (let i = 0; i < alpha.length; i++) {
+      if (alpha[i] === 0 || distance[i] >= fadeEnd) continue
+      const t = Math.max(0, distance[i] - margin) / feather
+      alpha[i] = Math.round(alpha[i] * t * t * (3 - 2 * t))
+    }
   } finally {
-    kernel?.delete()
+    distances.delete()
     excluded.delete()
   }
 }

@@ -138,8 +138,9 @@ do rosto da webcam com um raio proporcional ao tamanho do rosto. A
 malha amostra essa máscara alfa pelas UVs da webcam, enquanto o retrato
 continua usando as UVs do alvo e a correção de cor em Lab. A máscara
 acompanha cada nova detecção, mesmo entre atualizações de cor. Por padrão,
-os olhos e o interior da boca usam a webcam para preservar o piscar e
-a fala. A webcam renderiza os triângulos voltados para a câmera, para
+as pálpebras, os olhos e os lábios completos usam a webcam, inclusive
+nos cantos. A transição para o retrato começa na pele ao redor dessas
+regiões. A webcam renderiza os triângulos voltados para a câmera, para
 evitar sobreposição na lateral quando o rosto gira. **Atenuar troca em
 perfil** permite suavizar viradas muito diferentes da foto e começa
 desligado. A luz estimada ilumina a vista 3D e a webcam mantém a cor
@@ -167,6 +168,49 @@ um canvas separado após a atualização da malha, para que a próxima
 inferência não sobrescreva o quadro exibido. Uma perda após o rastreamento
 dispara uma nova busca no mesmo quadro. Em falhas breves, o último quadro
 e sua malha continuam juntos enquanto a busca estiver dentro da janela de 120 ms.
+
+**A geometria vem do alvo, não do usuário.** Mapear apenas a textura do alvo
+sobre a malha do usuário produz "o usuário de máscara": o que torna um rosto
+reconhecível é a **proporção** — largura do maxilar, distância entre os olhos,
+altura da testa — e não a pele. `vision/faceFrame.js` monta um referencial
+ortonormal do rosto a partir dos centroides dos olhos e da boca, leva as duas
+nuvens de pontos a um espaço canônico (onde a pose desaparece e sobra a forma
+pura), combina a identidade do alvo com a expressão do usuário e devolve o
+resultado à pose atual:
+
+    forma = usuário_agora + quanto × (alvo − usuário_neutro)
+
+O controle **Assumir o rosto do alvo** é esse `quanto`: em 0 é o próprio
+rosto do usuário, em 1 são as proporções do alvo com a expressão do usuário —
+porque `usuário_agora − usuário_neutro` sobrevive à subtração.
+
+Efeito colateral valioso: geometria e coordenadas de textura passam a vir da
+**mesma** nuvem de pontos, a menos de uma transformação rígida — e rotação,
+translação e escala uniforme preservam a orientação dos triângulos. O rasgo de
+textura deixa de ser possível por construção.
+
+**O que a foto do alvo não mostra fica de fora.** Uma foto só tem pixels do
+que estava virado para a câmera. Os triângulos ocultos nela, se desenhados,
+recebem a imagem espelhada do lado visível — eram eles as faixas rasgadas.
+`visibleTriangles()` os remove uma vez, ao definir o alvo:
+
+| ângulo da foto do alvo | triângulos sem textura |
+|---|---|
+| frontal | 10 de 880 |
+| 15° | 26 |
+| 30° | 79 |
+| 45° | 137 |
+
+Por isso a foto do alvo precisa ser frontal: a 45° um sexto do rosto fica sem
+informação nenhuma.
+
+**Demonstração sem webcam (`?demo`).** Executa o caminho completo da troca
+usando o modelo canônico de rosto que acompanha a tabela de topologia: o alvo
+é o rosto de frente com outras proporções, o "usuário" é o mesmo rosto girando
+de −35° a +35°, e a textura é o xadrez de orientação. Xadrez legível e sem
+faixas em todos os ângulos significa que nenhum triângulo está sendo desenhado
+com a textura invertida. Serve para validar a troca sem depender de alguém
+sentar na frente da câmera.
 
 **Desempenho.** O FaceMesh analisa a webcam em 640×480 e os pontos são
 convertidos para o espaço do PDI, que usa o mesmo quadro em 320×240. A

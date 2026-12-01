@@ -16,11 +16,11 @@ import * as faceLandmarksDetection from '@tensorflow-models/face-landmarks-detec
  *  calculada uma vez continue valida em todos os frames. */
 export const NUM_LANDMARKS = 468
 
-// Contornos internos fechados do FaceMesh para preservar olhos e boca da webcam.
+// Contornos fechados das pálpebras e do perímetro externo dos lábios.
 export const EXPRESSION_CONTOURS = [
   [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246],
   [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466],
-  [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 415, 310, 311, 312, 13, 82, 81, 80, 191],
+  [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185],
 ]
 
 /** Estima a rotação lateral pelo eixo 3D entre as duas laterais do rosto. */
@@ -132,6 +132,23 @@ export class FaceModel {
       this.detector.dispose()
       this.detector = null
     }
+  }
+}
+
+/**
+ * Regioes usadas para montar o referencial 3D do rosto (vision/faceFrame.js).
+ *
+ * Centroides de contorno, e nao indices soltos: a media dilui o ruido de cada
+ * ponto e nao depende de nenhum indice em particular estar correto.
+ */
+export function getFaceRegions() {
+  const contours = faceLandmarksDetection.util.getKeypointIndexByContour(
+    faceLandmarksDetection.SupportedModels.MediaPipeFaceMesh
+  )
+  return {
+    leftEye: contours.leftEye ?? [],
+    rightEye: contours.rightEye ?? [],
+    lips: contours.lips ?? [],
   }
 }
 
