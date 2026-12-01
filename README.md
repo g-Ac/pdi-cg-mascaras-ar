@@ -24,6 +24,12 @@ Gráfica (CG). **Tema 3 da lista do enunciado.**
 - …
 - …
 
+## Links
+
+- **Aplicação publicada:** <https://g-ac.github.io/pdi-cg-mascaras-ar/>
+- **Autoteste no ar:** <https://g-ac.github.io/pdi-cg-mascaras-ar/?selftest>
+- **Demonstração sem webcam:** <https://g-ac.github.io/pdi-cg-mascaras-ar/?demo>
+
 ## Como executar
 
 ```bash
@@ -261,10 +267,16 @@ aplicação rodando.
 
 ## Entregáveis
 
-- [x] Repositório com o código-fonte
-- [ ] Aplicação publicada — **a fazer**
-- [ ] Vídeo de demonstração (3–5 min) — **a fazer**
-- [ ] Capturas de tela no README — **a fazer**
+- [x] Repositório: <https://github.com/g-Ac/pdi-cg-mascaras-ar>
+- [x] Aplicação publicada: <https://g-ac.github.io/pdi-cg-mascaras-ar/>
+- [ ] Histórico de commits de **todos os integrantes** — falta o segundo integrante commitar
+- [ ] Vídeo de demonstração (3–5 min)
+- [ ] Capturas de tela no README
+- [ ] Nomes e matrículas dos integrantes
+
+A publicação é automática: todo push no `master` dispara o workflow em
+`.github/workflows/deploy.yml`, que roda `npm run build` e sobe o `dist/`.
+Assim o que está no ar é sempre a build do código que está no repositório.
 
 ## Créditos e fontes
 
