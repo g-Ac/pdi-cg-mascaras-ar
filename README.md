@@ -19,10 +19,8 @@ Gráfica (CG). **Tema 3 da lista do enunciado.**
 
 ## Integrantes
 
-> **A PREENCHER** — nome completo e matrícula de cada integrante.
-
-- …
-- …
+- **Gabriel Caetano** — commits assinados como `Gabriel Araújo Caetano` ([@g-Ac](https://github.com/g-Ac))
+- **Gabriel Barbosa**
 
 ## Links
 
