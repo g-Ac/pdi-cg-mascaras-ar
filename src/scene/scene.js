@@ -2,7 +2,7 @@
  * scene/scene.js — Computacao Grafica: cena, camera, luzes e renderer.
  *
  * Atende ao requisito 2 do enunciado:
- *   - camera perspectiva + OrbitControls
+ *   - câmera ortográfica no modo webcam e perspectiva com OrbitControls na inspeção
  *   - duas fontes de luz (direcional + hemisferica)
  *   - texturas dinamicas (o fundo usa o frame da webcam a cada quadro)
  *   - animacao via renderer.setAnimationLoop (configurado em main.js)
@@ -15,17 +15,7 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 
-/** Posicao inicial da camera. A malha do rosto vive em torno do plano z = 0. */
-const CAMERA_Z = 4
-
-/**
- * Plano de fundo com o frame da webcam.
- *
- * A proporcao 8x6 e a mesma do canvas de trabalho (320x240), entao a imagem
- * aparece sem distorcao e um unico fator de escala serve para os dois eixos.
- */
 const BACKDROP_WIDTH = 8
-const BACKDROP_HEIGHT = 6
 const BACKDROP_Z = -2.5
 
 export class Stage {
@@ -33,21 +23,18 @@ export class Stage {
     this.scene = new THREE.Scene()
     this.scene.background = new THREE.Color(0x0b0d12)
 
-    this.camera = new THREE.PerspectiveCamera(
-      45,
-      window.innerWidth / window.innerHeight,
-      0.1,
-      100
-    )
-    this.camera.position.set(0, 0, CAMERA_Z)
+    this.videoCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100)
+    this.videoCamera.position.z = 20
+
+    this.orbitCamera = new THREE.PerspectiveCamera(45, 1, 0.1, 100)
+    this.orbitCamera.position.z = 6.5
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false })
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
-    this.renderer.setSize(window.innerWidth, window.innerHeight)
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
     container.appendChild(this.renderer.domElement)
 
-    this.controls = new OrbitControls(this.camera, this.renderer.domElement)
+    this.controls = new OrbitControls(this.orbitCamera, this.renderer.domElement)
     this.controls.enableDamping = true
     this.controls.dampingFactor = 0.08
     this.controls.target.set(0, 0, 0)
@@ -71,13 +58,17 @@ export class Stage {
     // --- Plano de fundo com textura dinamica da webcam ----------------
     this.backgroundTexture = new THREE.CanvasTexture(backgroundCanvas)
     this.backgroundTexture.colorSpace = THREE.SRGBColorSpace
-    const bgGeometry = new THREE.PlaneGeometry(BACKDROP_WIDTH, BACKDROP_HEIGHT)
+    this.unitsPerPixel = BACKDROP_WIDTH / backgroundCanvas.width
+    const backdropHeight = backgroundCanvas.height * this.unitsPerPixel
+    const bgGeometry = new THREE.PlaneGeometry(BACKDROP_WIDTH, backdropHeight)
     const bgMaterial = new THREE.MeshBasicMaterial({
       map: this.backgroundTexture,
       toneMapped: false,
+      depthWrite: false,
     })
     this.backdrop = new THREE.Mesh(bgGeometry, bgMaterial)
     this.backdrop.position.set(0, 0, BACKDROP_Z)
+    this.backdrop.renderOrder = -1
     this.scene.add(this.backdrop)
 
     // Chao sutil, para dar referencia espacial ao orbitar.
@@ -86,38 +77,35 @@ export class Stage {
     this.scene.add(grid)
     this.grid = grid
 
+    this.setInspectionMode(false)
     this._onResize = this._onResize.bind(this)
+    this._onResize()
     window.addEventListener('resize', this._onResize)
   }
 
-  /**
-   * Escala que faz a malha 3D cair exatamente sobre o rosto filmado no fundo.
-   *
-   * Os dois estao em planos diferentes: o fundo em z = -2.5 e a malha em torno
-   * de z = 0. Como a projecao e perspectiva, o mesmo tamanho em unidades de
-   * mundo aparece maior no plano mais proximo da camera — por isso a razao
-   * entre as duas distancias entra na conta.
-   *
-   * Sem essa correcao a malha sai com cerca de metade do tamanho do rosto do
-   * fundo e o usuario ve dois rostos na tela.
-   *
-   * Usa CAMERA_Z, e nao a posicao atual da camera, de proposito: o registro e
-   * calculado uma vez, para a pose inicial. Ao orbitar, a malha se descola do
-   * fundo — que e justamente o que mostra que ela e um objeto 3D de verdade.
-   *
-   * @param {number} workWidth largura em pixels do canvas de trabalho
-   * @returns {number} unidades de mundo por pixel do canvas de trabalho
-   */
-  worldScaleForOverlay(workWidth) {
-    const unitsPerPixel = BACKDROP_WIDTH / workWidth
-    const perspective = CAMERA_Z / (CAMERA_Z - BACKDROP_Z)
-    return unitsPerPixel * perspective
+  setInspectionMode(enabled) {
+    this.controls.enabled = enabled
+    this.grid.visible = enabled
   }
 
   _onResize() {
-    this.camera.aspect = window.innerWidth / window.innerHeight
-    this.camera.updateProjectionMatrix()
-    this.renderer.setSize(window.innerWidth, window.innerHeight)
+    const viewportWidth = window.innerWidth
+    const viewportHeight = window.innerHeight
+    const aspect = viewportWidth / viewportHeight
+    const { width, height } = this.backdrop.geometry.parameters
+
+    // Enquadra todo o vídeo sem esticá-lo, inclusive em janelas verticais.
+    const halfHeight = Math.max(height, width / aspect) / 2
+    const halfWidth = halfHeight * aspect
+    this.videoCamera.left = -halfWidth
+    this.videoCamera.right = halfWidth
+    this.videoCamera.top = halfHeight
+    this.videoCamera.bottom = -halfHeight
+    this.videoCamera.updateProjectionMatrix()
+
+    this.orbitCamera.aspect = aspect
+    this.orbitCamera.updateProjectionMatrix()
+    this.renderer.setSize(viewportWidth, viewportHeight)
   }
 
   /**
@@ -137,8 +125,9 @@ export class Stage {
   }
 
   render() {
-    this.controls.update()
-    this.renderer.render(this.scene, this.camera)
+    if (this.controls.enabled) this.controls.update()
+    const camera = this.controls.enabled ? this.orbitCamera : this.videoCamera
+    this.renderer.render(this.scene, camera)
   }
 
   dispose() {

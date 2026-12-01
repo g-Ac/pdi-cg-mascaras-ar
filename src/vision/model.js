@@ -16,6 +16,27 @@ import * as faceLandmarksDetection from '@tensorflow-models/face-landmarks-detec
  *  calculada uma vez continue valida em todos os frames. */
 export const NUM_LANDMARKS = 468
 
+// Contornos internos fechados do FaceMesh para preservar olhos e boca da webcam.
+export const EXPRESSION_CONTOURS = [
+  [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246],
+  [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466],
+  [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 415, 310, 311, 312, 13, 82, 81, 80, 191],
+]
+
+/** Estima a rotação lateral pelo eixo 3D entre as duas laterais do rosto. */
+export function faceYaw(points) {
+  const left = points[234]
+  const right = points[454]
+  return Math.atan2((right.z ?? 0) - (left.z ?? 0), Math.hypot(right.x - left.x, right.y - left.y))
+}
+
+/** Atenua a foto entre 22,5° e 45° de diferença em relação ao ângulo de captura. */
+export function swapOpacityForPose(points, targetYaw) {
+  const difference = Math.abs(faceYaw(points) - targetYaw)
+  const progress = Math.min(1, Math.max(0, (difference - Math.PI / 8) / (Math.PI / 8)))
+  return 1 - progress * progress * (3 - 2 * progress)
+}
+
 /**
  * Pesos servidos pela propria aplicacao (public/models/).
  *
@@ -40,6 +61,7 @@ const REMOTE_MODELS = {
 export class FaceModel {
   constructor() {
     this.detector = null
+    this.inference = Promise.resolve()
     this.backend = null
     /** 'local' ou 'remoto' — exibido na UI. */
     this.modelSource = null
@@ -79,26 +101,25 @@ export class FaceModel {
     )
   }
 
-  /**
-   * Roda a inferencia e devolve os 468 pontos, ou null se nenhum rosto
-   * foi encontrado.
-   *
-   * Os tensores internos do detector sao liberados pelo proprio pacote; o
-   * tf.tidy aqui protege contra vazamento de qualquer tensor intermediario
-   * criado neste escopo.
-   */
-  async estimate(input) {
-    if (!this.detector) return null
+  /** Devolve os landmarks sem compartilhar o rastreamento da webcam com a foto. */
+  estimate(input, { staticImageMode = false } = {}) {
+    const result = this.inference.then(async () => {
+      const detector = this.detector
+      if (!detector) return null
 
-    const faces = await this.detector.estimateFaces(input, { flipHorizontal: false })
-    if (!faces || faces.length === 0) return null
-
-    const keypoints = faces[0].keypoints
-    if (!keypoints || keypoints.length < NUM_LANDMARKS) return null
-
-    // Normaliza para exatamente 468 pontos — se refineLandmarks for ligado um
-    // dia, os pontos extras de iris ficam de fora e a topologia continua valida.
-    return keypoints.slice(0, NUM_LANDMARKS)
+      // Mesmo em staticImageMode, o detector pode associar a região anterior.
+      if (staticImageMode) detector.reset()
+      try {
+        const faces = await detector.estimateFaces(input, { flipHorizontal: false, staticImageMode })
+        const points = faces?.[0]?.keypoints
+        return points?.length >= NUM_LANDMARKS ? points.slice(0, NUM_LANDMARKS) : null
+      } finally {
+        if (staticImageMode && detector === this.detector) detector.reset()
+      }
+    })
+    // Um erro em uma foto não impede a próxima inferência da webcam.
+    this.inference = result.catch(() => {})
+    return result
   }
 
   /** Numero de tensores vivos — exibido na UI para evidenciar que nao ha vazamento. */

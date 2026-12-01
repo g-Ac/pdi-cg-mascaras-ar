@@ -3,14 +3,14 @@
  *
  * Pipeline, uma volta completa:
  *
- *   webcam ──> canvas 320x240 ──> TensorFlow.js (FaceMesh)
+ *   webcam ──> canvas 640x480 ──> TensorFlow.js (FaceMesh)
  *                   │                     │
  *                   │                     └─> 468 pontos 3D
  *                   │                             │
  *                   │                             ├─> vertices da malha (Three.js)
  *                   │                             └─> contorno facial
  *                   │                                     │
- *                   └─────> OpenCV.js <───────────────────┘
+ *                   └─ 320x240 ──> OpenCV.js <───────────┘
  *                               │
  *                               ├─> máscara (convexHull + morfologia + blur)
  *                               ├─> textura corrigida (Lab + CLAHE + bilateral)
@@ -24,18 +24,27 @@
 
 import './style.css'
 
+import { FACES } from 'face-mesh-face-geometry/geometry'
+
 import { Capture, imageFileToCanvas, WORK_WIDTH, WORK_HEIGHT } from './capture.js'
-import { FaceModel, getFaceOvalIndices, NUM_LANDMARKS } from './vision/model.js'
+import {
+  FaceModel,
+  getFaceOvalIndices,
+  faceYaw,
+  swapOpacityForPose,
+  EXPRESSION_CONTOURS,
+  NUM_LANDMARKS,
+} from './vision/model.js'
 import {
   loadOpenCV,
   pdiDefaults,
   buildFaceMask,
+  buildSwapBlendMask,
   transferColor,
   estimateLighting,
   showMask,
   applyMaskToAlpha,
 } from './vision/opencv.js'
-import { delaunay, orientTriangles, degenerateFraction } from './vision/delaunay.js'
 import { Stage } from './scene/scene.js'
 import { FaceSwapMesh } from './scene/faceMesh.js'
 import { createGUI, createStats, setStatus, setMetrics, drawToDebug } from './ui.js'
@@ -44,15 +53,19 @@ import { createGUI, createStats, setStatus, setMetrics, drawToDebug } from './ui
  *  Estado e parametros                                                 *
  * ------------------------------------------------------------------ */
 
+const TRACKING_GRACE_MS = 120
+
 const params = {
   ...pdiDefaults,
   depthScale: 1.0,
   smoothing: 0.55,
   wireframe: false,
+  inspect3D: false,
+  attenuateOnTurn: false,
   showBackdrop: true,
   lightingFromImage: true,
   lightBoost: 2.5,
-  inferEvery: 2,
+  inferEvery: 1,
   textureEvery: 6,
   showDebug: true,
 }
@@ -60,13 +73,12 @@ const params = {
 const state = {
   frame: 0,
   inferring: false,
-  hasTopology: false,
-  /** @type {number[]} topologia atual, guardada para auditar as UVs */
-  topology: [],
-  triangles: 0,
-  /** @type {{canvas:HTMLCanvasElement, imageData:ImageData, points:any[]}|null} */
+  lastInferenceFrame: 0,
+  lastTrackedAt: null,
+  tracking: 'aguardando vídeo',
+  /** @type {{imageData:ImageData, points:any[], yaw:number, lastTextureFrame:number|null}|null} */
   target: null,
-  lastFaceSeen: 0,
+  targetRequest: 0,
 }
 
 /* ------------------------------------------------------------------ *
@@ -90,20 +102,22 @@ texCanvas.width = WORK_WIDTH
 texCanvas.height = WORK_HEIGHT
 const texCtx = texCanvas.getContext('2d', { willReadFrequently: true })
 
-/**
- * Quadro congelado: a copia sobre a qual a inferencia e o PDI trabalham, e
- * que o plano de fundo exibe.
- *
- * Existe para manter malha e video no MESMO instante. O laco de renderizacao
- * roda a 60 FPS enquanto a inferencia e assincrona e leva dezenas de
- * milissegundos; se o fundo mostrasse o quadro ao vivo, ele estaria varios
- * frames a frente dos landmarks e a malha apareceria deslocada, justamente na
- * direcao em que a cabeca esta se movendo.
- */
+const blendCanvas = document.createElement('canvas')
+blendCanvas.width = WORK_WIDTH
+blendCanvas.height = WORK_HEIGHT
+
+/** Quadro congelado usado pela inferência e pelo PDI. */
 const frameCanvas = document.createElement('canvas')
 frameCanvas.width = WORK_WIDTH
 frameCanvas.height = WORK_HEIGHT
 const frameCtx = frameCanvas.getContext('2d', { willReadFrequently: true })
+
+// O upload da textura acontece ao renderizar. O próximo quadro de inferência
+// não pode sobrescrever o que já foi publicado com a malha anterior.
+const backdropCanvas = document.createElement('canvas')
+backdropCanvas.width = WORK_WIDTH
+backdropCanvas.height = WORK_HEIGHT
+const backdropCtx = backdropCanvas.getContext('2d')
 
 const capture = new Capture(videoEl)
 const model = new FaceModel()
@@ -130,17 +144,20 @@ async function init() {
     // o computador nao tiver webcam, a aplicacao continua de pe e pode ser
     // usada com fotos carregadas de arquivo — em vez de ficar numa tela vazia.
     setStatus('Montando a cena 3D…')
-    stage = new Stage(appEl, frameCanvas)
+    stage = new Stage(appEl, backdropCanvas)
     faceMesh = new FaceSwapMesh(WORK_WIDTH, WORK_HEIGHT, NUM_LANDMARKS)
-    // Registro da malha sobre o rosto filmado. Sem isto ela sai com metade do
-    // tamanho do fundo e aparecem dois rostos na tela.
-    faceMesh.worldScale = stage.worldScaleForOverlay(WORK_WIDTH)
+    faceMesh.worldScale = stage.unitsPerPixel
+    faceMesh.setIndices(FACES)
     faceMesh.setTexture(texCanvas)
     faceMesh.addTo(stage.scene)
 
     stats = createStats()
     createGUI(params, {
       onWireframe: (v) => faceMesh.setWireframeVisible(v),
+      onInspect3D: (v) => {
+        stage.setInspectionMode(v)
+        faceMesh.setInspectionMode(v)
+      },
       onBackdrop: (v) => {
         stage.backdrop.visible = v
       },
@@ -190,22 +207,15 @@ function tick() {
   stats.begin()
   state.frame++
 
-  const live = capture.grabFrame()
-  if (live) {
-    // O fundo nao e publicado aqui: ele so passa a exibir o quadro quando os
-    // landmarks tirados dele ficam prontos, em processFrame().
-
-    // A inferencia e assincrona e mais lenta que a renderizacao. Disparamos
-    // sem await e deixamos a cena continuar a 60 FPS; a malha e atualizada
-    // quando o resultado chega.
-    if (!state.inferring && state.frame % params.inferEvery === 0) {
-      state.inferring = true
-      processFrame()
-        .catch((err) => console.error('[pipeline]', err))
-        .finally(() => {
-          state.inferring = false
-        })
-    }
+  // Só amostra o vídeo quando houver capacidade para analisar o quadro.
+  if (!state.inferring && state.frame - state.lastInferenceFrame >= params.inferEvery && capture.grabFrame()) {
+    state.inferring = true
+    state.lastInferenceFrame = state.frame
+    processFrame()
+      .catch((err) => console.error('[pipeline]', err))
+      .finally(() => {
+        state.inferring = false
+      })
   }
 
   stage.render()
@@ -215,46 +225,61 @@ function tick() {
 }
 
 async function processFrame() {
-  // Congela o quadro: inferencia, PDI e fundo precisam ver exatamente os
-  // mesmos pixels.
   frameCtx.drawImage(capture.canvas, 0, 0)
-  const imageData = frameCtx.getImageData(0, 0, WORK_WIDTH, WORK_HEIGHT)
+  const trackingFrame = capture.isStill ? frameCanvas : capture.trackingCanvas
+  let points = await model.estimate(trackingFrame)
 
-  const points = await model.estimate(frameCanvas)
+  if (!points && state.tracking === 'rastreando') {
+    // O FaceMesh limpa a região anterior ao perder o rosto. A nova tentativa
+    // faz uma busca completa e analisa o mesmo quadro congelado.
+    points = await model.estimate(trackingFrame)
+  }
 
-  // So agora o fundo passa a exibir este quadro — junto com os landmarks que
-  // sairam dele.
-  stage.markBackgroundDirty()
-
-  if (params.showDebug) drawLandmarks(points)
-
-  if (!points) {
-    // Tolera perdas curtas de deteccao antes de esconder a malha.
-    if (state.frame - state.lastFaceSeen > 30) faceMesh.onFaceLost()
+  if (!points && state.lastTrackedAt !== null && performance.now() - state.lastTrackedAt < TRACKING_GRACE_MS) {
+    // Mantém juntos a imagem e a malha do último quadro alinhado.
+    state.tracking = 'recuperando rosto'
     return
   }
-  state.lastFaceSeen = state.frame
 
-  // No espelho, UV e geometria sao a MESMA nuvem de pontos, entao qualquer
-  // triangulacao valida serve e basta calcula-la na primeira deteccao.
-  if (!state.hasTopology) rebuildTopology(points)
-
-  faceMesh.depthScale = params.depthScale
-  faceMesh.smoothing = params.smoothing
-  faceMesh.updateGeometry(points)
-  faceMesh.setVisible(true)
-
-  const sourceMask = buildFaceMask(points, ovalIndices, WORK_WIDTH, WORK_HEIGHT, params)
-  try {
-    if (state.target) {
-      updateSwapTexture(imageData, sourceMask)
-    } else {
-      updateMirrorTexture(imageData, sourceMask, points)
-    }
-  } finally {
-    // Sem este delete o heap do WebAssembly cresce ate travar o navegador.
-    sourceMask.delete()
+  if (points && trackingFrame !== frameCanvas) {
+    const scale = WORK_WIDTH / trackingFrame.width
+    points = points.map(({ x, y, z = 0 }) => ({ x: x * scale, y: y * scale, z: z * scale }))
   }
+
+  if (params.showDebug) drawLandmarks(dbgLandmarks, frameCanvas, points)
+
+  if (points) {
+    const imageData = frameCtx.getImageData(0, 0, WORK_WIDTH, WORK_HEIGHT)
+    const sourceMask = buildFaceMask(points, ovalIndices, WORK_WIDTH, WORK_HEIGHT, params)
+    try {
+      if (state.target) {
+        updateSwapTexture(imageData, sourceMask)
+        updateSwapBlend(points)
+        const opacity = params.attenuateOnTurn ? swapOpacityForPose(points, state.target.yaw) : 1
+        faceMesh.setWebcamOpacity(opacity)
+      } else {
+        updateMirrorTexture(imageData, sourceMask, points)
+        faceMesh.setBlendMask(null)
+        faceMesh.setWebcamOpacity(1)
+      }
+
+      faceMesh.depthScale = params.depthScale
+      faceMesh.smoothing = params.smoothing
+      faceMesh.updateGeometry(points)
+      faceMesh.setVisible(true)
+      state.lastTrackedAt = performance.now()
+      state.tracking = 'rastreando'
+    } finally {
+      sourceMask.delete()
+    }
+  } else {
+    faceMesh.onFaceLost()
+    state.lastTrackedAt = null
+    state.tracking = 'sem rosto'
+  }
+
+  backdropCtx.drawImage(frameCanvas, 0, 0)
+  stage.markBackgroundDirty()
 }
 
 /**
@@ -279,9 +304,11 @@ function updateMirrorTexture(imageData, sourceMask, points) {
  * do usuario. E a operacao cara do pipeline, entao roda a cada N frames.
  */
 function updateSwapTexture(imageData, sourceMask) {
-  if (state.frame % params.textureEvery !== 0) return
-
   const target = state.target
+  const firstTexture = target.lastTextureFrame === null
+  // A inferencia pode sempre terminar entre os multiplos de textureEvery.
+  if (!firstTexture && state.frame - target.lastTextureFrame < params.textureEvery) return
+
   // A mascara do alvo e reconstruida aqui para refletir, sem atraso, qualquer
   // mudanca nos parametros de morfologia feita pela UI.
   const targetMask = buildFaceMask(
@@ -293,13 +320,11 @@ function updateSwapTexture(imageData, sourceMask) {
   )
   try {
     transferColor(target.imageData, imageData, targetMask, sourceMask, texCanvas, params)
-    applyMaskToAlpha(texCanvas, targetMask)
+    if (firstTexture) faceMesh.setUV(target.points)
     faceMesh.markTextureDirty()
+    target.lastTextureFrame = state.frame
 
-    if (params.showDebug) {
-      showMask(targetMask, dbgMask)
-      drawToDebug(texCanvas, dbgTexture)
-    }
+    if (params.showDebug) drawToDebug(texCanvas, dbgTexture)
   } finally {
     targetMask.delete()
   }
@@ -307,20 +332,27 @@ function updateSwapTexture(imageData, sourceMask) {
   applyLighting(imageData, sourceMask)
 }
 
-/**
- * Desenha os landmarks sobre o quadro que os gerou.
- *
- * E a checagem direta de "a IA esta vendo o rosto no lugar certo?". Se os
- * pontos caem sobre o rosto aqui, qualquer desalinhamento na cena 3D vem da
- * transformacao para o espaco de mundo, nao da deteccao — o que separa os
- * dois suspeitos sem precisar adivinhar.
- */
-function drawLandmarks(points) {
-  const ctx = dbgLandmarks.getContext('2d')
-  const w = dbgLandmarks.width
-  const h = dbgLandmarks.height
+// A borda acompanha cada detecção, mesmo quando a textura corrigida é reutilizada.
+function updateSwapBlend(points) {
+  const expressions = params.preserveExpressions ? EXPRESSION_CONTOURS : []
+  const mask = buildSwapBlendMask(points, ovalIndices, WORK_WIDTH, WORK_HEIGHT, params.jawFeather, expressions)
+  try {
+    showMask(mask, blendCanvas)
+  } finally {
+    mask.delete()
+  }
+
+  faceMesh.setBlendMask(blendCanvas)
+  if (params.showDebug) drawToDebug(blendCanvas, dbgMask)
+}
+
+/** Exibe os pontos na mesma imagem usada na detecção. */
+function drawLandmarks(canvas, source, points) {
+  const ctx = canvas.getContext('2d')
+  const w = canvas.width
+  const h = canvas.height
   ctx.clearRect(0, 0, w, h)
-  ctx.drawImage(frameCanvas, 0, 0, w, h)
+  ctx.drawImage(source, 0, 0, w, h)
   if (!points) return
 
   const sx = w / WORK_WIDTH
@@ -344,27 +376,6 @@ function drawLandmarks(points) {
   }
 }
 
-/**
- * Recalcula a topologia da malha sobre uma nuvem de pontos.
- *
- * Tem de ser a nuvem que define as COORDENADAS DE TEXTURA. Uma triangulacao
- * de Delaunay so e garantidamente valida no conjunto em que foi calculada;
- * aplicada a um rosto em outra pose, parte dos triangulos se inverte. Quando
- * esses mesmos pontos sao as UVs, o mapeamento do triangulo invertido dobra
- * sobre si mesmo e a textura aparece esticada em faixas.
- *
- * Medido com landmarks em contornos duplos (labios, palpebras), como os do
- * FaceMesh: 2,2% de triangulos invertidos com a cabeca virada 10 graus e
- * 8,2% com 30 graus — dezenas rasgando ao mesmo tempo.
- */
-function rebuildTopology(points) {
-  const indices = orientTriangles(delaunay(points), points)
-  faceMesh.setIndices(indices)
-  state.topology = indices
-  state.hasTopology = true
-  state.triangles = indices.length / 3
-}
-
 function applyLighting(imageData, sourceMask) {
   const light = estimateLighting(imageData, sourceMask)
   stage.applyEstimatedLighting(light, {
@@ -378,14 +389,9 @@ function updateMetrics() {
   const mem = model.memory()
   const mode = state.target ? 'troca' : 'espelho'
   const lit = state.light ? ` · luz ${(state.light.intensity * 100).toFixed(0)}%` : ''
-  // So faz sentido no modo troca: e la que as UVs vem de uma nuvem de pontos
-  // diferente da geometria e um triangulo invertido rasga a textura.
-  const uv = state.target
-    ? ` · ${(degenerateFraction(state.topology, state.target.points) * 100).toFixed(1)}% UV inválida`
-    : ''
   setMetrics(
-    `${mode} · ${state.triangles} triângulos · ${mem.numTensors} tensores · ` +
-      `${model.backend} · modelo ${model.modelSource}${lit}${uv}`
+    `${mode} · ${state.tracking} · ${FACES.length / 3} triângulos · ${mem.numTensors} tensores · ` +
+      `${model.backend} · modelo ${model.modelSource}${lit}`
   )
 }
 
@@ -423,8 +429,17 @@ async function onFileSelected(event) {
 }
 
 async function setTarget(canvas, origin) {
+  const request = ++state.targetRequest
   setStatus('Detectando rosto na imagem-alvo…')
-  const points = await model.estimate(canvas)
+  let points
+  try {
+    points = await model.estimate(canvas, { staticImageMode: true })
+  } catch (err) {
+    console.error('[alvo]', err)
+    if (request === state.targetRequest) setStatus('Falha ao analisar o rosto-alvo.', true)
+    return
+  }
+  if (request !== state.targetRequest) return
 
   if (!points) {
     setStatus(
@@ -437,27 +452,16 @@ async function setTarget(canvas, origin) {
   const imageData = canvas.getContext('2d', { willReadFrequently: true })
     .getImageData(0, 0, WORK_WIDTH, WORK_HEIGHT)
 
-  state.target = { canvas, imageData, points }
+  state.target = { imageData, points, yaw: faceYaw(points), lastTextureFrame: null }
 
-  // A topologia passa a ser calculada sobre o rosto-ALVO, porque sao os
-  // pontos dele que viram as coordenadas de textura. Mantendo a triangulacao
-  // do primeiro frame do usuario, os triangulos que mudaram de orientacao
-  // entre as duas poses rasgam a imagem em faixas.
-  rebuildTopology(points)
-
-  // A partir daqui cada vertice da malha do usuario busca sua cor no ponto
-  // correspondente do rosto-alvo. E a troca propriamente dita.
-  faceMesh.setUV(points)
-
-  drawToDebug(canvas, dbgTarget)
+  drawLandmarks(dbgTarget, canvas, points)
   btnClear.disabled = false
   setStatus(`Rosto-alvo definido (${origin}). Mexa a cabeça — a malha é sua, a cara é dele.`)
 }
 
 function clearTarget() {
+  state.targetRequest++
   state.target = null
-  // Volta a triangular sobre o proprio usuario no proximo frame detectado.
-  state.hasTopology = false
   btnClear.disabled = true
   const ctx = dbgTarget.getContext('2d')
   ctx.clearRect(0, 0, dbgTarget.width, dbgTarget.height)
@@ -495,7 +499,7 @@ async function initSelfTest() {
     stage.backdrop.visible = false
 
     faceMesh = new FaceSwapMesh(WORK_WIDTH, WORK_HEIGHT, NUM_LANDMARKS)
-    faceMesh.worldScale = stage.worldScaleForOverlay(WORK_WIDTH)
+    faceMesh.worldScale = stage.unitsPerPixel
     faceMesh.setIndices(indices)
     faceMesh.setUV(points)
     faceMesh.setTexture(texCanvas)
@@ -505,16 +509,7 @@ async function initSelfTest() {
     faceMesh.setVisible(true)
     faceMesh.markTextureDirty()
 
-    // Esta verificacao precisa da cena montada: a malha tem de cair
-    // exatamente sobre o rosto do plano de fundo.
-    mod.checkOverlayRegistration(stage, faceMesh)
-
-    // Afasta a camera para caber a malha de teste. Os landmarks sinteticos
-    // cobrem quase todo o quadro — um rosto real ocupa bem menos — e na
-    // escala de registro isso nao caberia na tela. Feito DEPOIS da
-    // verificacao acima, que mede o registro na pose inicial da camera.
-    stage.camera.position.z = 7
-    stage.controls.update()
+    mod.checkOverlayRegistration(stage, faceMesh, points)
 
     stats = createStats()
     stage.renderer.setAnimationLoop(() => {

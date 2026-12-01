@@ -42,10 +42,12 @@ export function getCV() {
 /** Parametros default do pipeline de PDI, editados em tempo real pela UI. */
 export const pdiDefaults = {
   maskErode: 3, // raio da erosao da mascara (morfologia)
-  maskFeather: 9, // desvio do blur gaussiano que suaviza a borda (impar)
+  maskFeather: 9, // tamanho do kernel gaussiano da máscara de PDI (ímpar)
+  jawFeather: 50, // suavização da troca no rosto da webcam, em porcentagem
+  preserveExpressions: true,
   colorStrength: 0.85, // intensidade da transferencia de cor em Lab (0..1)
   claheClip: 2.0, // limite de contraste do CLAHE
-  claheEnabled: true,
+  claheEnabled: false,
   bilateral: 5, // diametro do filtro bilateral (0 desliga)
 }
 
@@ -71,21 +73,13 @@ export function buildFaceMask(points, ovalIndices, width, height, params) {
 
   try {
     const oval = ovalIndices.length > 0 ? ovalIndices : points.map((_, i) => i)
-    const flat = []
-    for (const idx of oval) {
-      const p = points[idx]
-      if (!p) continue
-      flat.push(Math.round(p.x), Math.round(p.y))
-    }
+    const flat = contourCoordinates(points, oval)
     if (flat.length < 6) return mask
 
     contour = cv.matFromArray(flat.length / 2, 1, cv.CV_32SC2, flat)
     cv.convexHull(contour, hull, false, true)
 
-    const vec = new cv.MatVector()
-    vec.push_back(hull)
-    cv.fillPoly(mask, vec, new cv.Scalar(255))
-    vec.delete()
+    fillMask(mask, hull)
 
     // Morfologia: erosao com elemento eliptico.
     const r = Math.max(0, Math.round(params.maskErode))
@@ -106,6 +100,97 @@ export function buildFaceMask(points, ovalIndices, width, height, params) {
     hull.delete()
     if (contour) contour.delete()
     if (kernel) kernel.delete()
+  }
+}
+
+/** Máscara de composição no espaço do rosto da webcam. */
+export function buildSwapBlendMask(points, ovalIndices, width, height, feather, expressions = []) {
+  const flat = contourCoordinates(points, ovalIndices)
+  const mask = cv.Mat.zeros(height, width, cv.CV_8UC1)
+  if (flat.length < 6) return mask
+
+  let contour
+  let kernel
+  let insetMask
+  try {
+    contour = cv.matFromArray(flat.length / 2, 1, cv.CV_32SC2, flat)
+    fillMask(mask, contour)
+
+    // Como no MediaBox, a largura da transição acompanha o tamanho do rosto.
+    const bounds = cv.boundingRect(contour)
+    const faceSize = Math.min(bounds.width, bounds.height)
+    const fraction = Math.min(100, Math.max(0, feather)) / 100
+    const inset = faceSize * fraction * 0.14
+    const radius = Math.round(inset)
+    if (radius > 0) {
+      insetMask = new cv.Mat()
+      const size = radius * 2 + 1
+      kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(size, size))
+      cv.erode(mask, insetMask, kernel)
+
+      const blurSize = 2 * Math.ceil(1.5 * inset) + 1
+      const sigma = inset / 2
+      cv.GaussianBlur(insetMask, insetMask, new cv.Size(blurSize, blurSize), sigma, sigma, cv.BORDER_CONSTANT)
+      cv.bitwise_and(mask, insetMask, mask)
+    }
+    if (expressions.length > 0) preserveExpressionRegions(mask, points, expressions, faceSize)
+    return mask
+  } catch (err) {
+    mask.delete()
+    throw err
+  } finally {
+    contour?.delete()
+    kernel?.delete()
+    insetMask?.delete()
+  }
+}
+
+/** Abre espaço para os olhos e o interior da boca do quadro ao vivo. */
+function preserveExpressionRegions(mask, points, expressions, faceSize) {
+  const excluded = cv.Mat.zeros(mask.rows, mask.cols, cv.CV_8UC1)
+  let kernel
+  try {
+    for (const indices of expressions) {
+      const flat = contourCoordinates(points, indices)
+      if (flat.length < 6) continue
+      const contour = cv.matFromArray(flat.length / 2, 1, cv.CV_32SC2, flat)
+      try {
+        fillMask(excluded, contour)
+      } finally {
+        contour.delete()
+      }
+    }
+
+    const radius = Math.max(1, Math.round(faceSize * 0.018))
+    const size = radius * 2 + 1
+    kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(size, size))
+    cv.dilate(excluded, excluded, kernel)
+    cv.GaussianBlur(excluded, excluded, new cv.Size(size, size), 0)
+    cv.subtract(mask, excluded, mask)
+  } finally {
+    kernel?.delete()
+    excluded.delete()
+  }
+}
+
+function contourCoordinates(points, indices) {
+  const flat = []
+  for (const index of indices) {
+    const p = points[index]
+    if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+      flat.push(Math.round(p.x), Math.round(p.y))
+    }
+  }
+  return flat
+}
+
+function fillMask(mask, contour) {
+  const contours = new cv.MatVector()
+  try {
+    contours.push_back(contour)
+    cv.fillPoly(mask, contours, new cv.Scalar(255))
+  } finally {
+    contours.delete()
   }
 }
 

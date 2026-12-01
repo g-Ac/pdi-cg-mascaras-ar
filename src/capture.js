@@ -1,13 +1,8 @@
 /**
  * capture.js — aquisicao de imagem.
  *
- * Responsabilidade unica: entregar frames da webcam (ou de uma foto carregada)
- * como ImageData numa resolucao reduzida e constante.
- *
- * Por que resolucao reduzida: tanto a inferencia do TensorFlow.js quanto as
- * operacoes do OpenCV.js custam proporcionalmente ao numero de pixels. O
- * enunciado sugere 320x240 para manter >= 15 FPS; a renderizacao 3D continua
- * acontecendo na resolucao cheia da tela.
+ * Entrega duas versões do mesmo quadro: 640×480 para o FaceMesh e
+ * 320×240 para o OpenCV e a composição.
  */
 
 export const WORK_WIDTH = 320
@@ -18,6 +13,7 @@ export class Capture {
     this.video = videoEl
     this.stream = null
     this.mirrored = true
+    this.lastVideoTime = null
 
     // Fonte alternativa: quando definida, substitui a webcam como entrada do
     // pipeline. Permite que a aplicacao continue utilizavel num computador sem
@@ -30,10 +26,16 @@ export class Capture {
     this.canvas.width = WORK_WIDTH
     this.canvas.height = WORK_HEIGHT
     this.ctx = this.canvas.getContext('2d', { willReadFrequently: true })
+
+    this.trackingCanvas = document.createElement('canvas')
+    this.trackingCanvas.width = WORK_WIDTH * 2
+    this.trackingCanvas.height = WORK_HEIGHT * 2
+    this.trackingCtx = this.trackingCanvas.getContext('2d')
   }
 
   /** Pede acesso a webcam e espera o primeiro frame estar disponivel. */
   async start() {
+    this.lastVideoTime = null
     this.stream = await navigator.mediaDevices.getUserMedia({
       video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
       audio: false,
@@ -71,8 +73,7 @@ export class Capture {
   }
 
   /**
-   * Desenha o frame atual no canvas de trabalho, com recorte "cover" para
-   * preservar a proporcao do rosto (esticar deformaria os landmarks).
+   * Desenha o quadro inteiro no canvas de trabalho, preservando a proporção.
    */
   grabFrame() {
     if (!this.isReady) return null
@@ -84,24 +85,19 @@ export class Capture {
       return this.canvas
     }
 
-    const vw = this.video.videoWidth
-    const vh = this.video.videoHeight
-    const scale = Math.max(WORK_WIDTH / vw, WORK_HEIGHT / vh)
-    const dw = vw * scale
-    const dh = vh * scale
-    const dx = (WORK_WIDTH - dw) / 2
-    const dy = (WORK_HEIGHT - dh) / 2
+    const time = this.video.currentTime
+    if (time === this.lastVideoTime) return null
+    this.lastVideoTime = time
 
-    this.ctx.save()
+    this.trackingCtx.save()
     if (this.mirrored) {
-      // Efeito espelho: o usuario ve a cena reagir do mesmo lado que se moveu.
-      // Espelhar aqui (e nao na cena) mantem imagem, landmarks e mascara
-      // sempre no mesmo sistema de coordenadas.
-      this.ctx.translate(WORK_WIDTH, 0)
-      this.ctx.scale(-1, 1)
+      // As duas versões do quadro compartilham a mesma orientação e recorte.
+      this.trackingCtx.translate(this.trackingCanvas.width, 0)
+      this.trackingCtx.scale(-1, 1)
     }
-    this.ctx.drawImage(this.video, dx, dy, dw, dh)
-    this.ctx.restore()
+    drawFittedFrame(this.trackingCtx, this.video, this.video.videoWidth, this.video.videoHeight)
+    this.trackingCtx.restore()
+    this.ctx.drawImage(this.trackingCanvas, 0, 0, WORK_WIDTH, WORK_HEIGHT)
 
     return this.canvas
   }
@@ -146,13 +142,21 @@ export async function imageFileToCanvas(file) {
     canvas.height = WORK_HEIGHT
     const ctx = canvas.getContext('2d', { willReadFrequently: true })
 
-    const scale = Math.max(WORK_WIDTH / img.width, WORK_HEIGHT / img.height)
-    const dw = img.width * scale
-    const dh = img.height * scale
-    ctx.drawImage(img, (WORK_WIDTH - dw) / 2, (WORK_HEIGHT - dh) / 2, dw, dh)
+    drawFittedFrame(ctx, img, img.naturalWidth, img.naturalHeight)
 
     return canvas
   } finally {
     URL.revokeObjectURL(url)
   }
+}
+
+function drawFittedFrame(ctx, source, width, height) {
+  const frameWidth = ctx.canvas.width
+  const frameHeight = ctx.canvas.height
+  const scale = Math.min(frameWidth / width, frameHeight / height)
+  const dw = width * scale
+  const dh = height * scale
+  ctx.fillStyle = '#000'
+  ctx.fillRect(0, 0, frameWidth, frameHeight)
+  ctx.drawImage(source, (frameWidth - dw) / 2, (frameHeight - dh) / 2, dw, dh)
 }

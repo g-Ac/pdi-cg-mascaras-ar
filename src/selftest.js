@@ -13,6 +13,7 @@
  */
 
 import * as THREE from 'three'
+import { FACES } from 'face-mesh-face-geometry/geometry'
 import {
   loadOpenCV,
   getCV,
@@ -117,6 +118,15 @@ export async function runSelfTest() {
   const cv = getCV()
   const points = syntheticLandmarks()
   const params = { ...pdiDefaults }
+
+  check('Malha canônica cobre os 468 landmarks', () => {
+    const vertices = new Set(FACES)
+    if (FACES.length % 3 !== 0 || vertices.size !== NUM_LANDMARKS ||
+        Math.min(...FACES) !== 0 || Math.max(...FACES) !== NUM_LANDMARKS - 1) {
+      throw new Error('Índices da malha incompatíveis com o FaceMesh')
+    }
+    return `${FACES.length / 3} triângulos fixos`
+  })
 
   let indices = []
   check('Delaunay produz triângulos', () => {
@@ -232,46 +242,32 @@ export async function runSelfTest() {
   return { results, points, indices }
 }
 
-/**
- * Confere que a malha 3D cai exatamente sobre o rosto filmado no fundo.
- *
- * Projeta na tela dois pontos que precisam coincidir: um pixel do canvas de
- * trabalho desenhado no plano de fundo e o mesmo pixel levado ao plano da
- * malha pela escala de registro. Se divergirem, a aplicacao desenha dois
- * rostos de tamanhos diferentes — foi exatamente o que aconteceu antes da
- * correcao, e esta verificacao existe para que nao volte a acontecer.
- *
- * Precisa da cena montada, entao roda fora de runSelfTest(); o resultado e
- * acrescentado a mesma lista do relatorio.
- */
-export function checkOverlayRegistration(stage, faceMesh) {
-  check('Malha registrada sobre o fundo', () => {
-    const { camera, backdrop } = stage
+/** Compara os vértices da geometria 3D com os mesmos pixels no fundo. */
+export function checkOverlayRegistration(stage, faceMesh, points) {
+  check('Projeção ortográfica alinha a malha em qualquer profundidade', () => {
+    const { videoCamera, backdrop } = stage
     const plane = backdrop.geometry.parameters
-    const s = faceMesh.worldScale
-    camera.updateMatrixWorld(true)
+    const positions = faceMesh.geometry.getAttribute('position')
+    const onVideo = new THREE.Vector3()
+    const onMesh = new THREE.Vector3()
+    videoCamera.updateMatrixWorld(true)
 
     let worst = 0
-    for (const [px, py] of [[80, 60], [160, 120], [240, 180]]) {
-      // Onde esse pixel do canvas de trabalho aparece no plano de fundo.
-      const noFundo = new THREE.Vector3(
-        (px / WORK_WIDTH - 0.5) * plane.width,
-        -(py / WORK_HEIGHT - 0.5) * plane.height,
+    for (let i = 0; i < points.length; i++) {
+      const { x, y } = points[i]
+      onVideo.set(
+        (x / WORK_WIDTH - 0.5) * plane.width,
+        -(y / WORK_HEIGHT - 0.5) * plane.height,
         backdrop.position.z
-      ).project(camera)
-      // Onde o vertice correspondente da malha aparece.
-      const naMalha = new THREE.Vector3(
-        (px - WORK_WIDTH / 2) * s,
-        -(py - WORK_HEIGHT / 2) * s,
-        0
-      ).project(camera)
-      worst = Math.max(worst, Math.abs(noFundo.x - naMalha.x), Math.abs(noFundo.y - naMalha.y))
+      ).project(videoCamera)
+      onMesh.fromBufferAttribute(positions, i).project(videoCamera)
+      worst = Math.max(worst, Math.abs(onVideo.x - onMesh.x), Math.abs(onVideo.y - onMesh.y))
     }
 
     if (worst > 1e-6) {
       throw new Error(`malha e fundo divergem ${worst.toFixed(4)} em NDC`)
     }
-    return `coincidem (erro ${worst.toExponential(1)} NDC) · escala ${s.toFixed(5)} un/px`
+    return `${points.length} vértices · erro máximo ${worst.toExponential(1)} NDC`
   })
 }
 

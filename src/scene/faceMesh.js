@@ -4,7 +4,7 @@
  * Este arquivo e o ponto de encontro das tres tecnologias:
  *
  *   TensorFlow.js  ->  posicao dos vertices  (468 pontos do FaceMesh, por frame)
- *   Delaunay       ->  indices dos triangulos (topologia, calculada uma vez)
+ *   FaceMeshFaceGeometry -> índices canônicos dos triângulos
  *   rosto-alvo     ->  coordenadas de textura (UV, calculadas uma vez)
  *   OpenCV.js      ->  a propria textura e o canal alfa (por frame)
  *
@@ -24,32 +24,33 @@ export class FaceSwapMesh {
     this.height = height
     this.count = count
 
-    // Escala que leva pixels da imagem para unidades de mundo. Quem manda e
-    // Stage.worldScaleForOverlay(), para que a malha caia exatamente sobre o
-    // rosto do plano de fundo; este valor so vale como default caso a malha
-    // seja usada fora de uma cena com fundo.
+    // O modo webcam usa a mesma escala de unidades por pixel no fundo e na malha.
     this.worldScale = 2.4 / width
     this.depthScale = 1.0
     this.smoothing = 0.55 // 0 = sem suavizacao, 1 = congelado
 
     this.positions = new Float32Array(count * 3)
-    this.smoothed = new Float32Array(count * 3)
+    this.smoothedDepth = new Float32Array(count)
     this.hasPrevious = false
 
     this.geometry = new THREE.BufferGeometry()
     this.geometry.setAttribute('position', new THREE.BufferAttribute(this.positions, 3))
     this.geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2))
+    this.geometry.setAttribute('uv1', new THREE.BufferAttribute(new Float32Array(count * 2), 2))
 
-    this.material = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      roughness: 0.72,
-      metalness: 0.0,
+    const surface = { transparent: true, alphaTest: 0.05 }
+    // Na webcam, desenha só faces voltadas à câmera. Triângulos virados no
+    // contorno de um perfil podem puxar a textura para o lado oposto.
+    this.webcamMaterial = new THREE.MeshBasicMaterial({ ...surface, side: THREE.FrontSide, toneMapped: false })
+    this.inspectionMaterial = new THREE.MeshStandardMaterial({
+      ...surface,
       side: THREE.DoubleSide,
-      transparent: true,
-      alphaTest: 0.05,
+      roughness: 0.72,
+      metalness: 0,
     })
+    this.materials = [this.webcamMaterial, this.inspectionMaterial]
 
-    this.mesh = new THREE.Mesh(this.geometry, this.material)
+    this.mesh = new THREE.Mesh(this.geometry, this.webcamMaterial)
     this.mesh.visible = false
     this.mesh.frustumCulled = false // a bbox muda a cada frame
 
@@ -66,6 +67,7 @@ export class FaceSwapMesh {
     this.wireMesh.frustumCulled = false
 
     this.texture = null
+    this.blendTexture = null
   }
 
   /** Adiciona a malha (e o wireframe) a cena. */
@@ -74,17 +76,9 @@ export class FaceSwapMesh {
     scene.add(this.wireMesh)
   }
 
-  /**
-   * Define a topologia da malha (quais pontos formam cada triangulo).
-   *
-   * Calculada uma unica vez por Delaunay. Como os indices do FaceMesh sao
-   * semanticamente fixos, a mesma topologia serve para qualquer rosto.
-   *
-   * @param {number[]} indices  lista achatada de triangulos
-   */
+  /** Define os índices da topologia uma vez, antes de processar os quadros. */
   setIndices(indices) {
     this.geometry.setIndex(indices)
-    this.hasTopology = indices.length > 0
   }
 
   /**
@@ -111,8 +105,41 @@ export class FaceSwapMesh {
     if (this.texture) this.texture.dispose()
     this.texture = new THREE.CanvasTexture(canvas)
     this.texture.colorSpace = THREE.SRGBColorSpace
-    this.material.map = this.texture
-    this.material.needsUpdate = true
+    for (const material of this.materials) {
+      material.map = this.texture
+      material.needsUpdate = true
+    }
+  }
+
+  /** Usa o canal verde da máscara em escala de cinza como alfa da face. */
+  setBlendMask(canvas) {
+    if (canvas) {
+      if (!this.blendTexture) {
+        this.blendTexture = new THREE.CanvasTexture(canvas)
+        this.blendTexture.channel = 1 // uv1, no espaço da webcam
+        this.blendTexture.generateMipmaps = false
+        this.blendTexture.minFilter = THREE.LinearFilter
+      }
+      this.blendTexture.image = canvas
+      this.blendTexture.needsUpdate = true
+    }
+
+    const alphaMap = canvas ? this.blendTexture : null
+    if (this.webcamMaterial.alphaMap !== alphaMap) {
+      for (const material of this.materials) {
+        material.alphaMap = alphaMap
+        material.alphaTest = alphaMap ? 0.01 : 0.05
+        material.needsUpdate = true
+      }
+    }
+  }
+
+  setInspectionMode(enabled) {
+    this.mesh.material = enabled ? this.inspectionMaterial : this.webcamMaterial
+  }
+
+  setWebcamOpacity(opacity) {
+    this.webcamMaterial.opacity = opacity
   }
 
   /** O canvas de textura mudou neste frame e precisa voltar para a GPU. */
@@ -123,8 +150,7 @@ export class FaceSwapMesh {
   /**
    * Atualiza as posicoes dos vertices a partir dos landmarks do frame atual.
    *
-   * Aplica media movel exponencial: o FaceMesh oscila alguns pixels entre
-   * quadros consecutivos e, sem suavizacao, a malha treme visivelmente.
+   * Suaviza a profundidade sem atrasar a posição x/y em relação ao vídeo.
    *
    * @param {{x:number,y:number,z:number}[]} points
    */
@@ -132,6 +158,7 @@ export class FaceSwapMesh {
     const s = this.worldScale
     const cx = this.width / 2
     const cy = this.height / 2
+    const blendUV = this.geometry.getAttribute('uv1')
     const a = this.hasPrevious ? Math.min(0.99, Math.max(0, this.smoothing)) : 0
 
     for (let i = 0; i < this.count; i++) {
@@ -140,20 +167,19 @@ export class FaceSwapMesh {
       // y da imagem cresce para baixo; no espaco 3D cresce para cima.
       const y = -(p.y - cy) * s
       // z do FaceMesh fica mais negativo conforme o ponto se aproxima.
-      const z = -(p.z ?? 0) * s * this.depthScale
+      const z = -(p.z ?? 0)
+      this.smoothedDepth[i] = a * this.smoothedDepth[i] + (1 - a) * z
 
       const o = i * 3
-      this.smoothed[o] = a * this.smoothed[o] + (1 - a) * x
-      this.smoothed[o + 1] = a * this.smoothed[o + 1] + (1 - a) * y
-      this.smoothed[o + 2] = a * this.smoothed[o + 2] + (1 - a) * z
-
-      this.positions[o] = this.smoothed[o]
-      this.positions[o + 1] = this.smoothed[o + 1]
-      this.positions[o + 2] = this.smoothed[o + 2]
+      this.positions[o] = x
+      this.positions[o + 1] = y
+      this.positions[o + 2] = this.smoothedDepth[i] * s * this.depthScale
+      blendUV.setXY(i, p.x / this.width, 1 - p.y / this.height)
     }
 
     this.hasPrevious = true
     this.geometry.getAttribute('position').needsUpdate = true
+    blendUV.needsUpdate = true
     // Normais recalculadas a cada frame para a luz direcional responder a
     // mudanca de expressao e de angulo da cabeca.
     this.geometry.computeVertexNormals()
@@ -178,8 +204,9 @@ export class FaceSwapMesh {
 
   dispose() {
     this.geometry.dispose()
-    this.material.dispose()
+    for (const material of this.materials) material.dispose()
     this.wireMaterial.dispose()
     if (this.texture) this.texture.dispose()
+    this.blendTexture?.dispose()
   }
 }

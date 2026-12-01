@@ -33,16 +33,20 @@ npm run preview   # serve a build de produção
 ## Como usar
 
 1. Autorize o acesso à webcam. A aplicação inicia em **modo espelho**: a malha
-   3D é construída sobre o seu rosto e cai **exatamente sobre ele** na imagem.
-   Ligue **Mostrar malha** no painel, ou arraste com o mouse, para confirmar
-   que ela está ali.
+   3D acompanha o seu rosto na imagem. Ligue **Mostrar malha** no painel
+   para conferir o encaixe.
 2. Clique em **Capturar rosto-alvo da webcam** (ou **Carregar foto**) para
    definir o rosto que será vestido.
 3. A malha continua sendo a sua — os movimentos, a expressão, o ângulo da
    cabeça. A aparência passa a ser a do alvo.
-4. Arraste com o mouse para orbitar a câmera e ver a malha de perfil,
-   descolada do vídeo.
-5. Ajuste os parâmetros de PDI no painel à direita e observe o efeito em tempo real.
+4. Ative **Vista 3D (orbitar)** no painel e arraste para ver a malha de
+   perfil. Desative a opção para voltar ao enquadramento da webcam.
+5. Ajuste **Suavização do maxilar (%)** com a troca ativa. O painel
+   **Máscara aplicada** mostra a transição para o vídeo.
+
+A webcam e a foto-alvo mantêm o quadro inteiro, com faixas pretas quando
+necessário. O painel do alvo sobrepõe os pontos que o FaceMesh detectou
+na foto, em uma análise separada da webcam.
 
 Os quatro painéis da esquerda mostram o pipeline por dentro: o rosto-alvo, a
 textura produzida pelo OpenCV, a máscara e — o mais útil para diagnóstico —
@@ -52,10 +56,9 @@ rodou.
 ## Autoteste
 
 Abra `http://localhost:5173/?selftest` para rodar o pipeline com landmarks
-sintéticos e uma textura de orientação, **sem precisar de webcam**. São nove
-verificações — triangulação, operações de PDI, estimativa de iluminação,
-mapeamento de textura e registro da malha sobre o fundo — com relatório na
-tela.
+sintéticos e uma textura de orientação, **sem precisar de webcam**. O relatório
+verifica as operações de PDI, a topologia da malha e o alinhamento de vértices
+com profundidades diferentes sobre o vídeo.
 
 Serve para conferir que nada regrediu antes da apresentação e para validar o
 projeto num computador sem câmera. Na textura de teste, `TOPO`/`BASE` e
@@ -65,14 +68,14 @@ estiver trocado, o mapeamento UV regrediu.
 ## Pipeline
 
 ```
-webcam ──> canvas 320x240 ──> TensorFlow.js (FaceMesh)
+webcam ──> canvas 640x480 ──> TensorFlow.js (FaceMesh)
                 │                      │
                 │                      └─> 468 pontos 3D
                 │                              │
                 │                              ├─> vértices da malha (Three.js)
                 │                              └─> contorno facial
                 │                                      │
-                └─────> OpenCV.js <────────────────────┘
+                └─ 320x240 ──> OpenCV.js <────────────┘
                             │
                             ├─> máscara (convexHull + morfologia + blur)
                             ├─> textura corrigida (Lab + CLAHE + bilateral)
@@ -86,9 +89,8 @@ a iluminação vem do PDI**. Nenhum vértice é escrito à mão e a cena não ex
 sem as duas etapas anteriores.
 
 O elo que torna a troca possível: os 468 índices do FaceMesh são
-semanticamente fixos (o ponto 1 é sempre a ponta do nariz). Calculamos a
-triangulação **uma vez** e usamos os landmarks do rosto-alvo como coordenadas
-UV. Assim o vértice *i* da malha do usuário busca sua cor no ponto *i* do
+semanticamente fixos (o ponto 1 fica no nariz). Usamos a topologia canônica
+do FaceMeshFaceGeometry e os landmarks do rosto-alvo como coordenadas UV. Assim o vértice *i* da malha do usuário busca sua cor no ponto *i* do
 rosto-alvo — o canto do olho recebe o canto do olho.
 
 ## Técnicas de PDI aplicadas (OpenCV.js)
@@ -115,7 +117,7 @@ src/
 ├── vision/
 │   ├── opencv.js      # carregamento do OpenCV e operações de PDI
 │   ├── model.js       # carregamento e inferência do TensorFlow.js
-│   └── delaunay.js    # triangulação de Delaunay (Bowyer-Watson)
+│   └── delaunay.js    # triangulação de Delaunay usada no autoteste
 ├── scene/
 │   ├── scene.js       # cena, câmera, luzes, renderer
 │   └── faceMesh.js    # a malha controlada pelos dados de PDI/IA
@@ -125,16 +127,23 @@ src/
 
 ## Decisões técnicas
 
-**Triangulação implementada do zero (`vision/delaunay.js`).** O build do
-OpenCV.js usado não inclui `cv.Subdiv2D` e o pacote
-`@tensorflow-models/face-landmarks-detection` não exporta a tabela
-`TRIANGULATION` do MediaPipe (ela só existe nos demos do repositório).
-Implementamos Bowyer-Watson. Roda fora do laço de renderização: uma vez na
-primeira detecção e outra a cada rosto-alvo definido.
+**Malha canônica.** Os 880 triângulos do
+[FaceMeshFaceGeometry](https://github.com/spite/FaceMeshFaceGeometry) usam
+sempre os mesmos índices dos 468 landmarks. A troca muda a textura e suas
+coordenadas UV, com a geometria acompanhando os pontos da webcam. O autoteste
+continua usando a implementação de Bowyer-Watson para o rosto sintético.
 
-**`seamlessClone` não está disponível** no build do OpenCV.js. A emenda é
-feita por máscara com erosão + feather gaussiano aplicada ao canal alfa, o que
-no caso da malha 3D produz resultado equivalente.
+**Composição no maxilar.** Na troca, o OpenCV recua e suaviza o contorno
+do rosto da webcam com um raio proporcional ao tamanho do rosto. A
+malha amostra essa máscara alfa pelas UVs da webcam, enquanto o retrato
+continua usando as UVs do alvo e a correção de cor em Lab. A máscara
+acompanha cada nova detecção, mesmo entre atualizações de cor. Por padrão,
+os olhos e o interior da boca usam a webcam para preservar o piscar e
+a fala. A webcam renderiza os triângulos voltados para a câmera, para
+evitar sobreposição na lateral quando o rosto gira. **Atenuar troca em
+perfil** permite suavizar viradas muito diferentes da foto e começa
+desligado. A luz estimada ilumina a vista 3D e a webcam mantém a cor
+calculada pelo OpenCV.
 
 **Modelos servidos localmente.** Por padrão o pacote baixa os pesos de
 `tfhub.dev` em tempo de execução — o que levava **14,7 s** no primeiro
@@ -143,49 +152,27 @@ atrás de um proxy. Os pesos (1,85 MB) estão em `public/models/` e carregam em
 **103 ms**. O código cai de volta para o tfhub se os arquivos locais faltarem,
 e a barra de status mostra qual origem foi usada.
 
-**Registro da malha sobre a imagem.** A malha vive no plano `z = 0` e o fundo
-com o frame da webcam em `z = -2.5`. Como a projeção é perspectiva, aplicar a
-mesma escala nos dois faz a malha aparecer com cerca de **49%** do tamanho do
-rosto filmado — duas caras na tela. `Stage.worldScaleForOverlay()` corrige
-pela razão entre as distâncias à câmera, e o autoteste projeta pontos
-equivalentes nos dois planos para garantir que continuam coincidindo.
-
-Com **Escala de profundidade** em 0 a sobreposição vira um filtro 2D perfeito;
-em 1 a geometria 3D aparece. Deslizar entre os dois mostra exatamente o que a
-malha tridimensional acrescenta.
-
-**A triangulação é calculada sobre o rosto que define a textura.** Uma
-triangulação de Delaunay só é garantidamente válida no conjunto de pontos em
-que foi calculada. Aplicada a um rosto em outra pose, parte dos triângulos se
-inverte — e como esses mesmos pontos são as coordenadas UV, o mapeamento
-daquele triângulo dobra sobre si mesmo e a textura aparece esticada em faixas.
-Medido com landmarks dispostos em contornos duplos (lábios, pálpebras), como
-os do FaceMesh:
-
-| topologia de uma pose, UVs de outra | triângulos invertidos |
-|---|---|
-| mesma pose | 0,0% |
-| cabeça virada 10° | 2,2% |
-| cabeça virada 30° | 8,2% |
-| outro rosto, mesma pose | 0,0% |
-
-É a diferença de **pose** que quebra, não a diferença entre rostos. Por isso a
-topologia é recalculada quando um rosto-alvo é definido, sobre os pontos dele.
-No modo espelho a questão não existe: UV e geometria são a mesma nuvem. A
-barra de status mostra a fração de UV inválida no modo troca — deve ficar em
-0,0%.
+**Registro da malha sobre a imagem.** O modo webcam usa projeção
+ortográfica e aplica a mesma escala por pixel à malha e ao fundo. Assim,
+a profundidade altera a forma e a iluminação sem deslocar o vértice na
+imagem. A suavização temporal atua na profundidade para manter x/y no
+quadro atual. A vista 3D usa uma câmera perspectiva com órbita.
 
 **Malha e vídeo no mesmo instante.** A renderização roda a 60 FPS e a
 inferência é assíncrona. Publicar o quadro ao vivo no plano de fundo deixava o
 vídeo 3 ou 4 quadros à frente dos landmarks, e a malha aparecia deslocada na
 direção em que a cabeça se movia. O quadro passa a ser congelado numa cópia
-antes da inferência: o PDI trabalha sobre ela e o fundo só a exibe quando os
-landmarks dela ficam prontos.
+antes da inferência. O PDI lê essa cópia e o fundo recebe os pixels em
+um canvas separado após a atualização da malha, para que a próxima
+inferência não sobrescreva o quadro exibido. Uma perda após o rastreamento
+dispara uma nova busca no mesmo quadro. Em falhas breves, o último quadro
+e sua malha continuam juntos enquanto a busca estiver dentro da janela de 120 ms.
 
-**Desempenho.** PDI e inferência rodam a 320×240; a renderização 3D usa a
-resolução cheia da tela. A inferência acontece a cada N frames e a
-transferência de cor (operação mais cara) a cada M frames — ambos ajustáveis
-no painel *Desempenho*. FPS exibido via stats.js.
+**Desempenho.** O FaceMesh analisa a webcam em 640×480 e os pontos são
+convertidos para o espaço do PDI, que usa o mesmo quadro em 320×240. A
+captura aguarda a inferência anterior e a renderização 3D usa a resolução
+cheia da tela. Os intervalos de inferência e de transferência de cor
+são ajustáveis no painel *Desempenho*. FPS exibido via stats.js.
 
 **Gestão de memória.** Todo `cv.Mat` é liberado com `delete()` em bloco
 `finally`. A contagem de tensores vivos do TensorFlow.js aparece na barra de
@@ -207,7 +194,9 @@ status para evidenciar que não há vazamento.
 
 - MediaPipe FaceMesh via [`@tensorflow-models/face-landmarks-detection`](https://github.com/tensorflow/tfjs-models/tree/master/face-landmarks-detection)
 - Transferência de cor: método de Reinhard et al., *Color Transfer between Images* (2001)
-- Triangulação: algoritmo de Bowyer-Watson, implementado pela equipe
+- Malha e projeção: [FaceMeshFaceGeometry e exemplo Face Transfer](https://github.com/spite/FaceMeshFaceGeometry), licença MIT
+- Suavização do contorno: abordagem do [MediaBox](https://github.com/akram0zaki/mediabox/blob/main/src/faces/masks.ts), adaptada para OpenCV e Three.js
+- Triangulação do autoteste: algoritmo de Bowyer-Watson, implementado pela equipe
 - Three.js, OpenCV.js, lil-gui, stats.js
 
 Partes deste código foram escritas com auxílio de ferramenta de IA generativa
