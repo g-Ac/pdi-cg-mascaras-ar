@@ -71,7 +71,10 @@ const params = {
   smoothing: 0.55,
   wireframe: false,
   inspect3D: false,
-  attenuateOnTurn: false,
+  // Ligada por padrao: alem de ~30 graus de diferenca para a foto do alvo,
+  // um terco da malha fica sem textura utilizavel. Desvanecer e muito melhor
+  // do que mostrar o rosto esburacado.
+  attenuateOnTurn: true,
   showBackdrop: true,
   lightingFromImage: true,
   lightBoost: 2.5,
@@ -92,6 +95,8 @@ const state = {
   lastPoints: null,
   /** Triangulos deixados de fora por nao aparecerem na foto do alvo. */
   hiddenTriangles: 0,
+  /** Triangulos escondidos neste quadro por esticarem a textura. */
+  culled: 0,
   targetRequest: 0,
 }
 
@@ -290,7 +295,12 @@ async function processFrame() {
       faceMesh.smoothing = params.smoothing
       // A malha recebe a forma do alvo; a mascara de mistura continua no
       // espaco da webcam, por isso os dois conjuntos de pontos.
-      faceMesh.updateGeometry(geometryPoints(points), points)
+      const geom = geometryPoints(points)
+      state.culled = faceMesh.cullStretchedTriangles(
+        geom,
+        state.target ? state.target.points : points
+      )
+      faceMesh.updateGeometry(geom, points)
       faceMesh.setVisible(true)
       // Guardado para virar o "neutro" do usuario na proxima captura de alvo.
       state.lastPoints = points
@@ -440,8 +450,15 @@ function updateMetrics() {
   const mem = model.memory()
   const mode = state.target ? 'troca' : 'espelho'
   const lit = state.light ? ` · luz ${(state.light.intensity * 100).toFixed(0)}%` : ''
+  // Contagem real da malha, nao o total fixo da tabela: o que importa e
+  // quantos triangulos estao sendo DESENHADOS depois dos descartes.
+  const total = FACES.length / 3
+  const drawn = total - state.hiddenTriangles - state.culled
+  const mesh = state.target
+    ? ` · ${drawn}/${total} triângulos (${state.hiddenTriangles} sem textura, ${state.culled} esticados)`
+    : ` · ${total} triângulos`
   setMetrics(
-    `${mode} · ${state.tracking} · ${FACES.length / 3} triângulos · ${mem.numTensors} tensores · ` +
+    `${mode} · ${state.tracking}${mesh} · ${mem.numTensors} tensores · ` +
       `${model.backend} · modelo ${model.modelSource}${lit}`
   )
 }

@@ -78,7 +78,78 @@ export class FaceSwapMesh {
 
   /** Define os índices da topologia uma vez, antes de processar os quadros. */
   setIndices(indices) {
-    this.geometry.setIndex(indices)
+    // Guardados num buffer preallocado: cullStretchedTriangles() reescreve a
+    // lista a cada quadro e alocar um array novo a 60 FPS seria desperdicio.
+    this.indices = indices
+    this.indexArray = new Uint16Array(indices)
+    this.geometry.setIndex(new THREE.BufferAttribute(this.indexArray, 1))
+    this.geometry.setDrawRange(0, indices.length)
+    this.culled = 0
+  }
+
+  /**
+   * Esconde os triangulos que esticariam a textura neste quadro.
+   *
+   * Na silhueta do rosto — onde a superficie vira para longe da camera — o
+   * triangulo fica quase de perfil: sua area projetada encolhe para quase
+   * nada enquanto a area que ele ocupa na textura continua a mesma. O
+   * resultado e um naco largo de imagem espremido em poucos pixels, que
+   * aparece como faixas estriadas na borda do rosto.
+   *
+   * O criterio e a razao entre as duas areas, normalizada pela razao media do
+   * quadro — assim nao depende de alvo e usuario terem o mesmo tamanho. Entra
+   * junto o caso em que as orientacoes discordam, que inverte a textura.
+   *
+   * Um triangulo escondido deixa um vazio justamente onde o rosto se
+   * auto-oclui, que e o que deveria acontecer ali.
+   *
+   * @param {{x:number,y:number}[]} geom pontos que definem a geometria
+   * @param {{x:number,y:number}[]} uv   pontos que definem as coordenadas UV
+   * @returns {number} quantos triangulos ficaram escondidos
+   */
+  cullStretchedTriangles(geom, uv) {
+    const src = this.indices
+    if (!src || src.length === 0) return 0
+
+    const area = (p, a, b, c) =>
+      (p[b].x - p[a].x) * (p[c].y - p[a].y) - (p[b].y - p[a].y) * (p[c].x - p[a].x)
+
+    // Razao media entre os dois espacos, para o criterio nao depender de
+    // escala: rostos de tamanhos diferentes dariam limiares diferentes.
+    let sumGeom = 0
+    let sumUV = 0
+    for (let i = 0; i < src.length; i += 3) {
+      sumGeom += Math.abs(area(geom, src[i], src[i + 1], src[i + 2]))
+      sumUV += Math.abs(area(uv, src[i], src[i + 1], src[i + 2]))
+    }
+    const typical = sumUV > 0 ? sumGeom / sumUV : 1
+    const floor = 0.08 * typical
+
+    const dst = this.indexArray
+    let n = 0
+    for (let i = 0; i < src.length; i += 3) {
+      const a = src[i]
+      const b = src[i + 1]
+      const c = src[i + 2]
+      const g = area(geom, a, b, c)
+      const u = area(uv, a, b, c)
+
+      if (u === 0 || g === 0) continue
+      if (g > 0 !== u > 0) continue // textura invertida neste triangulo
+      if (Math.abs(g) < floor * Math.abs(u)) continue // comprimido demais
+
+      dst[n++] = a
+      dst[n++] = b
+      dst[n++] = c
+    }
+
+    // O resto vira triangulos (0,0,0), de area nula, para nao contaminarem
+    // computeVertexNormals().
+    dst.fill(0, n)
+    this.geometry.getIndex().needsUpdate = true
+    this.geometry.setDrawRange(0, n)
+    this.culled = (src.length - n) / 3
+    return this.culled
   }
 
   /**
