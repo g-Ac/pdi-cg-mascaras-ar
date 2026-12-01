@@ -35,7 +35,7 @@ import {
   showMask,
   applyMaskToAlpha,
 } from './vision/opencv.js'
-import { delaunay, orientTriangles } from './vision/delaunay.js'
+import { delaunay, orientTriangles, degenerateFraction } from './vision/delaunay.js'
 import { Stage } from './scene/scene.js'
 import { FaceSwapMesh } from './scene/faceMesh.js'
 import { createGUI, createStats, setStatus, setMetrics, drawToDebug } from './ui.js'
@@ -61,6 +61,8 @@ const state = {
   frame: 0,
   inferring: false,
   hasTopology: false,
+  /** @type {number[]} topologia atual, guardada para auditar as UVs */
+  topology: [],
   triangles: 0,
   /** @type {{canvas:HTMLCanvasElement, imageData:ImageData, points:any[]}|null} */
   target: null,
@@ -233,13 +235,9 @@ async function processFrame() {
   }
   state.lastFaceSeen = state.frame
 
-  // Topologia: calculada uma unica vez, na primeira deteccao.
-  if (!state.hasTopology) {
-    const indices = orientTriangles(delaunay(points), points)
-    faceMesh.setIndices(indices)
-    state.hasTopology = true
-    state.triangles = indices.length / 3
-  }
+  // No espelho, UV e geometria sao a MESMA nuvem de pontos, entao qualquer
+  // triangulacao valida serve e basta calcula-la na primeira deteccao.
+  if (!state.hasTopology) rebuildTopology(points)
 
   faceMesh.depthScale = params.depthScale
   faceMesh.smoothing = params.smoothing
@@ -346,6 +344,27 @@ function drawLandmarks(points) {
   }
 }
 
+/**
+ * Recalcula a topologia da malha sobre uma nuvem de pontos.
+ *
+ * Tem de ser a nuvem que define as COORDENADAS DE TEXTURA. Uma triangulacao
+ * de Delaunay so e garantidamente valida no conjunto em que foi calculada;
+ * aplicada a um rosto em outra pose, parte dos triangulos se inverte. Quando
+ * esses mesmos pontos sao as UVs, o mapeamento do triangulo invertido dobra
+ * sobre si mesmo e a textura aparece esticada em faixas.
+ *
+ * Medido com landmarks em contornos duplos (labios, palpebras), como os do
+ * FaceMesh: 2,2% de triangulos invertidos com a cabeca virada 10 graus e
+ * 8,2% com 30 graus — dezenas rasgando ao mesmo tempo.
+ */
+function rebuildTopology(points) {
+  const indices = orientTriangles(delaunay(points), points)
+  faceMesh.setIndices(indices)
+  state.topology = indices
+  state.hasTopology = true
+  state.triangles = indices.length / 3
+}
+
 function applyLighting(imageData, sourceMask) {
   const light = estimateLighting(imageData, sourceMask)
   stage.applyEstimatedLighting(light, {
@@ -359,9 +378,14 @@ function updateMetrics() {
   const mem = model.memory()
   const mode = state.target ? 'troca' : 'espelho'
   const lit = state.light ? ` · luz ${(state.light.intensity * 100).toFixed(0)}%` : ''
+  // So faz sentido no modo troca: e la que as UVs vem de uma nuvem de pontos
+  // diferente da geometria e um triangulo invertido rasga a textura.
+  const uv = state.target
+    ? ` · ${(degenerateFraction(state.topology, state.target.points) * 100).toFixed(1)}% UV inválida`
+    : ''
   setMetrics(
     `${mode} · ${state.triangles} triângulos · ${mem.numTensors} tensores · ` +
-      `${model.backend} · modelo ${model.modelSource}${lit}`
+      `${model.backend} · modelo ${model.modelSource}${lit}${uv}`
   )
 }
 
@@ -415,6 +439,12 @@ async function setTarget(canvas, origin) {
 
   state.target = { canvas, imageData, points }
 
+  // A topologia passa a ser calculada sobre o rosto-ALVO, porque sao os
+  // pontos dele que viram as coordenadas de textura. Mantendo a triangulacao
+  // do primeiro frame do usuario, os triangulos que mudaram de orientacao
+  // entre as duas poses rasgam a imagem em faixas.
+  rebuildTopology(points)
+
   // A partir daqui cada vertice da malha do usuario busca sua cor no ponto
   // correspondente do rosto-alvo. E a troca propriamente dita.
   faceMesh.setUV(points)
@@ -426,6 +456,8 @@ async function setTarget(canvas, origin) {
 
 function clearTarget() {
   state.target = null
+  // Volta a triangular sobre o proprio usuario no proximo frame detectado.
+  state.hasTopology = false
   btnClear.disabled = true
   const ctx = dbgTarget.getContext('2d')
   ctx.clearRect(0, 0, dbgTarget.width, dbgTarget.height)

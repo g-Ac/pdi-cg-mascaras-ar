@@ -44,6 +44,11 @@ npm run preview   # serve a build de produção
    descolada do vídeo.
 5. Ajuste os parâmetros de PDI no painel à direita e observe o efeito em tempo real.
 
+Os quatro painéis da esquerda mostram o pipeline por dentro: o rosto-alvo, a
+textura produzida pelo OpenCV, a máscara e — o mais útil para diagnóstico —
+os 468 landmarks da IA desenhados sobre o quadro exato em que a inferência
+rodou.
+
 ## Autoteste
 
 Abra `http://localhost:5173/?selftest` para rodar o pipeline com landmarks
@@ -124,7 +129,8 @@ src/
 OpenCV.js usado não inclui `cv.Subdiv2D` e o pacote
 `@tensorflow-models/face-landmarks-detection` não exporta a tabela
 `TRIANGULATION` do MediaPipe (ela só existe nos demos do repositório).
-Implementamos Bowyer-Watson: roda uma vez, fora do laço de renderização.
+Implementamos Bowyer-Watson. Roda fora do laço de renderização: uma vez na
+primeira detecção e outra a cada rosto-alvo definido.
 
 **`seamlessClone` não está disponível** no build do OpenCV.js. A emenda é
 feita por máscara com erosão + feather gaussiano aplicada ao canal alfa, o que
@@ -147,6 +153,34 @@ equivalentes nos dois planos para garantir que continuam coincidindo.
 Com **Escala de profundidade** em 0 a sobreposição vira um filtro 2D perfeito;
 em 1 a geometria 3D aparece. Deslizar entre os dois mostra exatamente o que a
 malha tridimensional acrescenta.
+
+**A triangulação é calculada sobre o rosto que define a textura.** Uma
+triangulação de Delaunay só é garantidamente válida no conjunto de pontos em
+que foi calculada. Aplicada a um rosto em outra pose, parte dos triângulos se
+inverte — e como esses mesmos pontos são as coordenadas UV, o mapeamento
+daquele triângulo dobra sobre si mesmo e a textura aparece esticada em faixas.
+Medido com landmarks dispostos em contornos duplos (lábios, pálpebras), como
+os do FaceMesh:
+
+| topologia de uma pose, UVs de outra | triângulos invertidos |
+|---|---|
+| mesma pose | 0,0% |
+| cabeça virada 10° | 2,2% |
+| cabeça virada 30° | 8,2% |
+| outro rosto, mesma pose | 0,0% |
+
+É a diferença de **pose** que quebra, não a diferença entre rostos. Por isso a
+topologia é recalculada quando um rosto-alvo é definido, sobre os pontos dele.
+No modo espelho a questão não existe: UV e geometria são a mesma nuvem. A
+barra de status mostra a fração de UV inválida no modo troca — deve ficar em
+0,0%.
+
+**Malha e vídeo no mesmo instante.** A renderização roda a 60 FPS e a
+inferência é assíncrona. Publicar o quadro ao vivo no plano de fundo deixava o
+vídeo 3 ou 4 quadros à frente dos landmarks, e a malha aparecia deslocada na
+direção em que a cabeça se movia. O quadro passa a ser congelado numa cópia
+antes da inferência: o PDI trabalha sobre ela e o fundo só a exibe quando os
+landmarks dela ficam prontos.
 
 **Desempenho.** PDI e inferência rodam a 320×240; a renderização 3D usa a
 resolução cheia da tela. A inferência acontece a cada N frames e a

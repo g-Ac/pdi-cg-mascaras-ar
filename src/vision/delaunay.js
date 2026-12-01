@@ -133,6 +133,32 @@ export function delaunay(points, { minArea = 0.5 } = {}) {
 }
 
 /**
+ * Fracao de triangulos que ficam invertidos ou finissimos quando a topologia
+ * e aplicada a OUTRA nuvem de pontos.
+ *
+ * Serve para vigiar a condicao exata do rasgo de textura: se os pontos que
+ * recebem a topologia sao tambem os que definem as coordenadas UV, um
+ * triangulo invertido dobra o mapeamento sobre si mesmo e a imagem aparece
+ * esticada em faixas naquele pedaco da malha.
+ *
+ * @param {number[]} indices    topologia ja orientada por orientTriangles
+ * @param {{x:number,y:number}[]} points  nuvem onde a topologia sera aplicada
+ * @returns {number} 0 = topologia perfeitamente valida para esses pontos
+ */
+export function degenerateFraction(indices, points, minArea = 0.5) {
+  if (indices.length === 0) return 0
+  let bad = 0
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = points[indices[i]]
+    const b = points[indices[i + 1]]
+    const c = points[indices[i + 2]]
+    const cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if (cross <= 0 || Math.abs(cross) / 2 < minArea) bad++
+  }
+  return bad / (indices.length / 3)
+}
+
+/**
  * Garante que todos os triangulos tenham a mesma orientacao (anti-horaria no
  * espaco da imagem). Sem isso, metade das faces da malha ficaria virada para
  * tras e sumiria sob FrontSide culling no Three.js.
