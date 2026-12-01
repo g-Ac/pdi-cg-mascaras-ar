@@ -101,7 +101,19 @@ export class FaceModel {
     )
   }
 
-  /** Devolve os landmarks sem compartilhar o rastreamento da webcam com a foto. */
+  /**
+   * Devolve os landmarks sem compartilhar o rastreamento da webcam com a foto.
+   *
+   * Sobre gestao de memoria do TensorFlow.js: nao criamos nenhum tensor aqui.
+   * O canvas vai direto para o detector, que aloca e libera os seus. Por isso
+   * nao ha nada para envolver num tf.tidy() — que, alem disso, nao serve para
+   * funcao assincrona, porque retorna antes de o await terminar.
+   *
+   * O que garante a ausencia de vazamento sao duas outras coisas: dispose()
+   * ao descarregar o modelo, e a contagem de tensores vivos de tf.memory()
+   * exibida na barra de status, que fica constante com a aplicacao rodando —
+   * evidencia mais forte do que a simples presenca de um tf.tidy no codigo.
+   */
   estimate(input, { staticImageMode = false } = {}) {
     const result = this.inference.then(async () => {
       const detector = this.detector

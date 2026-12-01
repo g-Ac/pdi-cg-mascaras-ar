@@ -278,7 +278,14 @@ async function processFrame() {
 
   if (points) {
     const imageData = frameCtx.getImageData(0, 0, WORK_WIDTH, WORK_HEIGHT)
-    const sourceMask = buildFaceMask(points, ovalIndices, WORK_WIDTH, WORK_HEIGHT, params)
+    const sourceMask = buildFaceMask(
+      points,
+      ovalIndices,
+      WORK_WIDTH,
+      WORK_HEIGHT,
+      params,
+      imageData
+    )
     try {
       if (state.target) {
         updateSwapTexture(imageData, sourceMask)

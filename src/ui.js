@@ -60,6 +60,8 @@ export function createGUI(params, handlers = {}) {
   pdi.add(params, 'bilateral', 0, 15, 1).name('Filtro bilateral (d)')
   pdi.add(params, 'claheEnabled').name('CLAHE (equalização)')
   pdi.add(params, 'claheClip', 0.5, 8, 0.1).name('CLAHE — clip limit')
+  pdi.add(params, 'skinSegmentation').name('Segmentação de pele (YCrCb)')
+  pdi.add(params, 'skinTolerance', -20, 40, 1).name('Pele — tolerância')
 
   const cg = gui.addFolder('Computação gráfica (Three.js)')
   cg.add(params, 'identityMorph', 0, 1, 0.01).name('Assumir o rosto do alvo')

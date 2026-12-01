@@ -22,6 +22,7 @@ import {
   transferColor,
   estimateLighting,
   applyMaskToAlpha,
+  buildSkinMask,
 } from './vision/opencv.js'
 import { delaunay, orientTriangles } from './vision/delaunay.js'
 import { WORK_WIDTH, WORK_HEIGHT } from './capture.js'
@@ -166,6 +167,40 @@ export async function runSelfTest() {
     const pct = (nonZero / (WORK_WIDTH * WORK_HEIGHT)) * 100
     if (pct > 95) throw new Error('máscara cobre quase tudo — convexHull não recortou')
     return `${pct.toFixed(0)}% da imagem`
+  })
+
+  check('Segmentação de pele isola o tom de pele', () => {
+    // Metade com um tom de pele tipico, metade com azul: a faixa de
+    // crominancia tem de separar as duas sem ajuda de mais nada.
+    const canvas = document.createElement('canvas')
+    canvas.width = WORK_WIDTH
+    canvas.height = WORK_HEIGHT
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
+    ctx.fillStyle = '#c68642'
+    ctx.fillRect(0, 0, WORK_WIDTH / 2, WORK_HEIGHT)
+    ctx.fillStyle = '#2b4fa2'
+    ctx.fillRect(WORK_WIDTH / 2, 0, WORK_WIDTH / 2, WORK_HEIGHT)
+
+    const skin = buildSkinMask(ctx.getImageData(0, 0, WORK_WIDTH, WORK_HEIGHT), params)
+    try {
+      let acertos = 0
+      let falsos = 0
+      for (let y = 0; y < WORK_HEIGHT; y++) {
+        for (let x = 0; x < WORK_WIDTH; x++) {
+          if (skin.ucharPtr(y, x)[0] <= 127) continue
+          if (x < WORK_WIDTH / 2) acertos++
+          else falsos++
+        }
+      }
+      const metade = (WORK_WIDTH / 2) * WORK_HEIGHT
+      const detectado = (100 * acertos) / metade
+      const engano = (100 * falsos) / metade
+      if (detectado < 90) throw new Error(`só ${detectado.toFixed(0)}% da pele detectada`)
+      if (engano > 10) throw new Error(`${engano.toFixed(0)}% do fundo virou pele`)
+      return `pele ${detectado.toFixed(0)}% · fundo ${engano.toFixed(0)}%`
+    } finally {
+      skin.delete()
+    }
   })
 
   check('estimateLighting detecta a direção da luz', () => {

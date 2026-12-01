@@ -49,6 +49,74 @@ export const pdiDefaults = {
   claheClip: 2.0, // limite de contraste do CLAHE
   claheEnabled: false,
   bilateral: 5, // diametro do filtro bilateral (0 desliga)
+  skinSegmentation: true, // recorta a mascara pelo que e pele, em YCrCb
+  skinTolerance: 0, // alarga ou aperta a faixa de crominancia da pele
+}
+
+/* ------------------------------------------------------------------ *
+ *  Segmentacao de pele                                                 *
+ * ------------------------------------------------------------------ */
+
+/**
+ * Faixa de crominancia da pele humana em YCrCb (Chai & Ngan, 1999):
+ * 133 <= Cr <= 173 e 77 <= Cb <= 127.
+ *
+ * Por que YCrCb e nao RGB: a luminancia (Y) fica num canal separado, entao a
+ * faixa vale para pele clara e escura e aguenta mudanca de iluminacao — o que
+ * em RGB exigiria uma faixa diferente para cada tom e cada luz.
+ */
+const SKIN_CR = [133, 173]
+const SKIN_CB = [77, 127]
+
+/**
+ * Mascara dos pixels de pele.
+ *
+ * Converte para YCrCb e aplica limiarizacao por faixa nos dois canais de
+ * crominancia; fechamento morfologico tapa os buracos dos olhos, das
+ * sobrancelhas e das sombras, e abertura remove pontinhos soltos do fundo.
+ *
+ * @returns {any} cv.Mat CV_8UC1 — quem chama libera.
+ */
+export function buildSkinMask(imageData, params) {
+  const src = cv.matFromImageData(imageData)
+  const ycrcb = new cv.Mat()
+  const mask = new cv.Mat()
+  let low = null
+  let high = null
+  let kernel = null
+
+  try {
+    cv.cvtColor(src, ycrcb, cv.COLOR_RGBA2RGB)
+    cv.cvtColor(ycrcb, ycrcb, cv.COLOR_RGB2YCrCb)
+
+    const t = params.skinTolerance ?? 0
+    const clamp = (v) => Math.min(255, Math.max(0, v))
+    low = new cv.Mat(ycrcb.rows, ycrcb.cols, ycrcb.type(), [
+      0,
+      clamp(SKIN_CR[0] - t),
+      clamp(SKIN_CB[0] - t),
+      0,
+    ])
+    high = new cv.Mat(ycrcb.rows, ycrcb.cols, ycrcb.type(), [
+      255,
+      clamp(SKIN_CR[1] + t),
+      clamp(SKIN_CB[1] + t),
+      0,
+    ])
+    cv.inRange(ycrcb, low, high, mask)
+
+    kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(7, 7))
+    cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, kernel)
+    cv.morphologyEx(mask, mask, cv.MORPH_OPEN, kernel)
+
+    return mask
+  } finally {
+    src.delete()
+    ycrcb.delete()
+    low?.delete()
+    high?.delete()
+    kernel?.delete()
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -65,11 +133,12 @@ export const pdiDefaults = {
  *
  * @returns {any} cv.Mat CV_8UC1 — responsabilidade de quem chama liberar.
  */
-export function buildFaceMask(points, ovalIndices, width, height, params) {
+export function buildFaceMask(points, ovalIndices, width, height, params, imageData = null) {
   const hull = new cv.Mat()
   const mask = cv.Mat.zeros(height, width, cv.CV_8UC1)
   let contour = null
   let kernel = null
+  let skin = null
 
   try {
     const oval = ovalIndices.length > 0 ? ovalIndices : points.map((_, i) => i)
@@ -80,6 +149,20 @@ export function buildFaceMask(points, ovalIndices, width, height, params) {
     cv.convexHull(contour, hull, false, true)
 
     fillMask(mask, hull)
+
+    // Segmentacao de pele: recorta da envoltoria o que nao e pele — cabelo
+    // caido sobre o rosto, armacao de oculos, fundo visivel entre o contorno
+    // e a pele de verdade. A envoltoria e convexa por definicao e por isso
+    // sempre engloba um pouco do que nao interessa.
+    if (imageData && params.skinSegmentation) {
+      const hullArea = cv.countNonZero(mask)
+      skin = buildSkinMask(imageData, params)
+      cv.bitwise_and(mask, skin, skin)
+      // Rede de seguranca: sob luz muito dura, ou com tom de pele fora da
+      // faixa, a segmentacao pode zerar — e o rosto sumiria da tela. Se
+      // sobrou pouco, preferimos a mascara geometrica sozinha.
+      if (cv.countNonZero(skin) > hullArea * 0.25) skin.copyTo(mask)
+    }
 
     // Morfologia: erosao com elemento eliptico.
     const r = Math.max(0, Math.round(params.maskErode))
@@ -100,6 +183,7 @@ export function buildFaceMask(points, ovalIndices, width, height, params) {
     hull.delete()
     if (contour) contour.delete()
     if (kernel) kernel.delete()
+    if (skin) skin.delete()
   }
 }
 

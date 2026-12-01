@@ -1,12 +1,21 @@
-# Troca de Rostos 3D — PDI + Computação Gráfica
+# Máscaras e espelho em realidade aumentada — PDI + Computação Gráfica
 
-Aplicação web que captura o rosto pela webcam, reconstrói sua **malha 3D** em
-tempo real e a texturiza com o rosto de outra pessoa, corrigido para a
-iluminação real do ambiente. Roda 100% no navegador, sem back-end.
+Aplicação web que detecta o rosto pela webcam, ancora nele uma **malha 3D** em
+tempo real e a texturiza com o rosto de outra pessoa, com a iluminação da cena
+estimada a partir do brilho da própria imagem. Roda 100% no navegador, sem
+back-end.
 
 Atividade de Laboratório — Processamento Digital de Imagens (PDI) e Computação
-Gráfica (CG). Tema proposto pela equipe, variação do tema 3 (*Máscaras e
-espelho em realidade aumentada*).
+Gráfica (CG). **Tema 3 da lista do enunciado.**
+
+| O que o tema 3 pede | Onde está no projeto |
+|---|---|
+| PDI — equalização de histograma | CLAHE no canal L (`transferColor`) |
+| PDI — filtro bilateral | `cv.bilateralFilter` na pele (`transferColor`) |
+| PDI — segmentação de pele em HSV/YCrCb | `buildSkinMask`, faixa de crominância em YCrCb |
+| IA — pontos faciais (`face-landmarks-detection`) | MediaPipe FaceMesh, 468 pontos por quadro |
+| CG — malha 3D ancorada ao rosto | `FaceSwapMesh`: vértices reescritos a cada quadro |
+| CG — iluminação estimada do brilho da imagem | `estimateLighting` dirige a luz direcional da cena |
 
 ## Integrantes
 
@@ -95,15 +104,25 @@ rosto-alvo — o canto do olho recebe o canto do olho.
 
 ## Técnicas de PDI aplicadas (OpenCV.js)
 
-Cinco categorias diferentes, todas com parâmetros ajustáveis no painel:
+O enunciado pede no mínimo três categorias diferentes. São seis, todas com
+parâmetros ajustáveis no painel:
 
 | # | Categoria | Operação | Onde |
 |---|---|---|---|
 | 1 | Conversão de espaço de cor | RGB → CIE Lab (transferência de cor de Reinhard) | `transferColor` |
-| 2 | Contornos / envoltória convexa | `cv.convexHull` + `cv.fillPoly` | `buildFaceMask` |
-| 3 | Morfologia | `cv.erode` com elemento elíptico | `buildFaceMask` |
-| 4 | Suavização | `cv.GaussianBlur` (borda) e `cv.bilateralFilter` (pele) | `buildFaceMask`, `transferColor` |
-| 5 | Equalização de histograma | CLAHE no canal L | `transferColor` |
+| 2 | Segmentação / limiarização | pele por faixa de crominância em YCrCb (`cv.inRange`) | `buildSkinMask` |
+| 3 | Contornos / envoltória convexa | `cv.convexHull` + `cv.fillPoly` | `buildFaceMask` |
+| 4 | Morfologia | `cv.erode`, abertura e fechamento com elemento elíptico | `buildFaceMask`, `buildSkinMask` |
+| 5 | Suavização | `cv.GaussianBlur` (borda) e `cv.bilateralFilter` (pele) | `buildFaceMask`, `transferColor` |
+| 6 | Equalização de histograma | CLAHE no canal L | `transferColor` |
+
+**Por que YCrCb para a pele:** a luminância fica num canal só (Y), separada da
+crominância (Cr, Cb). A mesma faixa de Cr e Cb vale para pele clara e escura e
+aguenta mudança de iluminação — em RGB seria preciso uma faixa diferente para
+cada tom e cada luz. A segmentação recorta da envoltória convexa o que não é
+pele: cabelo caído no rosto, armação de óculos, fundo visível nas bordas. Se a
+detecção falhar (luz muito dura), a máscara geométrica continua valendo
+sozinha, para o rosto nunca sumir da tela.
 
 **Por que Lab e não RGB:** Lab separa luminância (L) de crominância (a, b),
 então corrigir o brilho do rosto-alvo não desloca a matiz da pele.
@@ -226,6 +245,19 @@ status para evidenciar que não há vazamento.
 
 > **A PREENCHER** — incluir: (1) modo espelho com wireframe ligado,
 > (2) troca de rostos ativa, (3) painel de parâmetros aberto.
+
+## Gestão de memória
+
+Todo `cv.Mat` é liberado com `delete()` em bloco `finally`, e o autoteste roda
+300 iterações do pipeline para provar que o alocador do WebAssembly não cresce.
+
+Sobre o `tf.tidy()` que o enunciado cita: **não criamos nenhum tensor**. O
+canvas vai direto para o detector, que aloca e libera os seus próprios — não há
+nada para envolver, e `tf.tidy()` de todo modo não serve para função
+assíncrona, porque retorna antes de o `await` terminar. O que garante a
+ausência de vazamento é `dispose()` ao descarregar o modelo e a contagem de
+tensores vivos de `tf.memory()`, exibida na barra de status e constante com a
+aplicação rodando.
 
 ## Entregáveis
 
