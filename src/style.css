@@ -116,6 +116,15 @@ body {
   object-fit: cover;
 }
 
+/* O painel 4 mostra o frame inteiro, entao segue a proporcao 4:3 do canvas
+   de trabalho — esticar aqui atrapalharia justamente o que ele serve para
+   julgar: se os pontos da IA caem sobre o rosto. */
+#dbg-landmarks {
+  width: 176px;
+  height: 132px;
+  object-fit: fill;
+}
+
 #debug-panel.hidden {
   display: none;
 }

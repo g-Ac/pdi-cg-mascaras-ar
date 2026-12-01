@@ -77,6 +77,7 @@ const debugPanel = document.getElementById('debug-panel')
 const dbgTarget = document.getElementById('dbg-target')
 const dbgTexture = document.getElementById('dbg-texture')
 const dbgMask = document.getElementById('dbg-mask')
+const dbgLandmarks = document.getElementById('dbg-landmarks')
 const btnCapture = document.getElementById('btn-capture')
 const btnClear = document.getElementById('btn-clear')
 const inputFile = document.getElementById('input-file')
@@ -86,6 +87,21 @@ const texCanvas = document.createElement('canvas')
 texCanvas.width = WORK_WIDTH
 texCanvas.height = WORK_HEIGHT
 const texCtx = texCanvas.getContext('2d', { willReadFrequently: true })
+
+/**
+ * Quadro congelado: a copia sobre a qual a inferencia e o PDI trabalham, e
+ * que o plano de fundo exibe.
+ *
+ * Existe para manter malha e video no MESMO instante. O laco de renderizacao
+ * roda a 60 FPS enquanto a inferencia e assincrona e leva dezenas de
+ * milissegundos; se o fundo mostrasse o quadro ao vivo, ele estaria varios
+ * frames a frente dos landmarks e a malha apareceria deslocada, justamente na
+ * direcao em que a cabeca esta se movendo.
+ */
+const frameCanvas = document.createElement('canvas')
+frameCanvas.width = WORK_WIDTH
+frameCanvas.height = WORK_HEIGHT
+const frameCtx = frameCanvas.getContext('2d', { willReadFrequently: true })
 
 const capture = new Capture(videoEl)
 const model = new FaceModel()
@@ -112,7 +128,7 @@ async function init() {
     // o computador nao tiver webcam, a aplicacao continua de pe e pode ser
     // usada com fotos carregadas de arquivo — em vez de ficar numa tela vazia.
     setStatus('Montando a cena 3D…')
-    stage = new Stage(appEl, capture.canvas)
+    stage = new Stage(appEl, frameCanvas)
     faceMesh = new FaceSwapMesh(WORK_WIDTH, WORK_HEIGHT, NUM_LANDMARKS)
     // Registro da malha sobre o rosto filmado. Sem isto ela sai com metade do
     // tamanho do fundo e aparecem dois rostos na tela.
@@ -172,9 +188,10 @@ function tick() {
   stats.begin()
   state.frame++
 
-  const frameCanvas = capture.grabFrame()
-  if (frameCanvas) {
-    stage.markBackgroundDirty()
+  const live = capture.grabFrame()
+  if (live) {
+    // O fundo nao e publicado aqui: ele so passa a exibir o quadro quando os
+    // landmarks tirados dele ficam prontos, em processFrame().
 
     // A inferencia e assincrona e mais lenta que a renderizacao. Disparamos
     // sem await e deixamos a cena continuar a 60 FPS; a malha e atualizada
@@ -196,8 +213,18 @@ function tick() {
 }
 
 async function processFrame() {
-  const imageData = capture.getImageData()
-  const points = await model.estimate(capture.canvas)
+  // Congela o quadro: inferencia, PDI e fundo precisam ver exatamente os
+  // mesmos pixels.
+  frameCtx.drawImage(capture.canvas, 0, 0)
+  const imageData = frameCtx.getImageData(0, 0, WORK_WIDTH, WORK_HEIGHT)
+
+  const points = await model.estimate(frameCanvas)
+
+  // So agora o fundo passa a exibir este quadro — junto com os landmarks que
+  // sairam dele.
+  stage.markBackgroundDirty()
+
+  if (params.showDebug) drawLandmarks(points)
 
   if (!points) {
     // Tolera perdas curtas de deteccao antes de esconder a malha.
@@ -280,6 +307,43 @@ function updateSwapTexture(imageData, sourceMask) {
   }
 
   applyLighting(imageData, sourceMask)
+}
+
+/**
+ * Desenha os landmarks sobre o quadro que os gerou.
+ *
+ * E a checagem direta de "a IA esta vendo o rosto no lugar certo?". Se os
+ * pontos caem sobre o rosto aqui, qualquer desalinhamento na cena 3D vem da
+ * transformacao para o espaco de mundo, nao da deteccao — o que separa os
+ * dois suspeitos sem precisar adivinhar.
+ */
+function drawLandmarks(points) {
+  const ctx = dbgLandmarks.getContext('2d')
+  const w = dbgLandmarks.width
+  const h = dbgLandmarks.height
+  ctx.clearRect(0, 0, w, h)
+  ctx.drawImage(frameCanvas, 0, 0, w, h)
+  if (!points) return
+
+  const sx = w / WORK_WIDTH
+  const sy = h / WORK_HEIGHT
+
+  ctx.fillStyle = '#3ddc97'
+  for (const p of points) ctx.fillRect(p.x * sx - 1, p.y * sy - 1, 2, 2)
+
+  // Contorno usado pela mascara, em destaque.
+  if (ovalIndices.length > 0) {
+    ctx.strokeStyle = '#ff6b6b'
+    ctx.lineWidth = 1.5
+    ctx.beginPath()
+    ovalIndices.forEach((idx, k) => {
+      const p = points[idx]
+      if (k === 0) ctx.moveTo(p.x * sx, p.y * sy)
+      else ctx.lineTo(p.x * sx, p.y * sy)
+    })
+    ctx.closePath()
+    ctx.stroke()
+  }
 }
 
 function applyLighting(imageData, sourceMask) {
