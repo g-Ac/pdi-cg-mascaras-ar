@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Troca de Rostos 3D — PDI + CG</title>
+  </head>
+  <body>
+    <!-- Cena 3D (Three.js) ocupa a tela inteira -->
+    <div id="app"></div>
+
+    <!-- Fonte de video da webcam. Fica oculto: quem aparece na tela e a cena 3D. -->
+    <video id="webcam" playsinline muted autoplay></video>
+
+    <!-- Paineis de inspecao do pipeline de PDI. Ajudam na apresentacao:
+         mostram o que o OpenCV esta produzindo a cada etapa. -->
+    <aside id="debug-panel">
+      <div class="debug-item">
+        <span class="debug-label">1 · Alvo (origem)</span>
+        <canvas id="dbg-target" width="256" height="256"></canvas>
+      </div>
+      <div class="debug-item">
+        <span class="debug-label">2 · Textura corrigida (PDI)</span>
+        <canvas id="dbg-texture" width="256" height="256"></canvas>
+      </div>
+      <div class="debug-item">
+        <span class="debug-label">3 · Máscara (convexHull + morfologia)</span>
+        <canvas id="dbg-mask" width="256" height="256"></canvas>
+      </div>
+    </aside>
+
+    <!-- Barra de status: estado do carregamento e metricas do pipeline -->
+    <header id="status-bar">
+      <span id="status-text">Inicializando…</span>
+      <span id="status-metrics"></span>
+    </header>
+
+    <!-- Acoes principais -->
+    <footer id="actions">
+      <button id="btn-capture" type="button" disabled>
+        Capturar rosto-alvo da webcam
+      </button>
+      <label class="file-button">
+        Carregar foto
+        <input id="input-file" type="file" accept="image/*" />
+      </label>
+      <button id="btn-clear" type="button" disabled>Remover alvo</button>
+    </footer>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

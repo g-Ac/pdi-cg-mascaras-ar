@@ -1,0 +1,357 @@
+/**
+ * main.js — inicializacao e laco principal.
+ *
+ * Pipeline, uma volta completa:
+ *
+ *   webcam ──> canvas 320x240 ──> TensorFlow.js (FaceMesh)
+ *                   │                     │
+ *                   │                     └─> 468 pontos 3D
+ *                   │                             │
+ *                   │                             ├─> vertices da malha (Three.js)
+ *                   │                             └─> contorno facial
+ *                   │                                     │
+ *                   └─────> OpenCV.js <───────────────────┘
+ *                               │
+ *                               ├─> máscara (convexHull + morfologia + blur)
+ *                               ├─> textura corrigida (Lab + CLAHE + bilateral)
+ *                               └─> iluminação estimada
+ *                                       │
+ *                                       └─> luz direcional da cena 3D
+ *
+ * Nenhuma etapa e decorativa: sem o OpenCV a malha nao tem textura nem luz;
+ * sem o TensorFlow.js ela nao tem geometria.
+ */
+
+import './style.css'
+
+import { Capture, imageFileToCanvas, WORK_WIDTH, WORK_HEIGHT } from './capture.js'
+import { FaceModel, getFaceOvalIndices, NUM_LANDMARKS } from './vision/model.js'
+import {
+  loadOpenCV,
+  pdiDefaults,
+  buildFaceMask,
+  transferColor,
+  estimateLighting,
+  showMask,
+  applyMaskToAlpha,
+} from './vision/opencv.js'
+import { delaunay, orientTriangles } from './vision/delaunay.js'
+import { Stage } from './scene/scene.js'
+import { FaceSwapMesh } from './scene/faceMesh.js'
+import { createGUI, createStats, setStatus, setMetrics, drawToDebug } from './ui.js'
+
+/* ------------------------------------------------------------------ *
+ *  Estado e parametros                                                 *
+ * ------------------------------------------------------------------ */
+
+const params = {
+  ...pdiDefaults,
+  depthScale: 1.0,
+  smoothing: 0.55,
+  wireframe: false,
+  showBackdrop: true,
+  lightingFromImage: true,
+  lightBoost: 2.5,
+  inferEvery: 2,
+  textureEvery: 6,
+  showDebug: true,
+}
+
+const state = {
+  frame: 0,
+  inferring: false,
+  hasTopology: false,
+  triangles: 0,
+  /** @type {{canvas:HTMLCanvasElement, imageData:ImageData, points:any[]}|null} */
+  target: null,
+  lastFaceSeen: 0,
+}
+
+/* ------------------------------------------------------------------ *
+ *  Elementos e canvases de trabalho                                    *
+ * ------------------------------------------------------------------ */
+
+const videoEl = document.getElementById('webcam')
+const appEl = document.getElementById('app')
+const debugPanel = document.getElementById('debug-panel')
+const dbgTarget = document.getElementById('dbg-target')
+const dbgTexture = document.getElementById('dbg-texture')
+const dbgMask = document.getElementById('dbg-mask')
+const btnCapture = document.getElementById('btn-capture')
+const btnClear = document.getElementById('btn-clear')
+const inputFile = document.getElementById('input-file')
+
+/** Canvas onde o OpenCV escreve a textura final aplicada na malha. */
+const texCanvas = document.createElement('canvas')
+texCanvas.width = WORK_WIDTH
+texCanvas.height = WORK_HEIGHT
+const texCtx = texCanvas.getContext('2d', { willReadFrequently: true })
+
+const capture = new Capture(videoEl)
+const model = new FaceModel()
+
+/** @type {Stage} */
+let stage
+/** @type {FaceSwapMesh} */
+let faceMesh
+/** @type {number[]} */
+let ovalIndices = []
+let stats
+
+/* ------------------------------------------------------------------ *
+ *  Inicializacao                                                       *
+ * ------------------------------------------------------------------ */
+
+async function init() {
+  try {
+    setStatus('Carregando OpenCV.js e TensorFlow.js…')
+    await Promise.all([loadOpenCV(), model.load()])
+    ovalIndices = getFaceOvalIndices()
+
+    setStatus('Pedindo acesso à webcam…')
+    await capture.start()
+
+    setStatus('Montando a cena 3D…')
+    stage = new Stage(appEl, capture.canvas)
+    faceMesh = new FaceSwapMesh(WORK_WIDTH, WORK_HEIGHT, NUM_LANDMARKS)
+    faceMesh.setTexture(texCanvas)
+    faceMesh.addTo(stage.scene)
+
+    stats = createStats()
+    createGUI(params, {
+      onWireframe: (v) => faceMesh.setWireframeVisible(v),
+      onBackdrop: (v) => {
+        stage.backdrop.visible = v
+      },
+      onDebug: (v) => debugPanel.classList.toggle('hidden', !v),
+    })
+
+    btnCapture.disabled = false
+    btnCapture.addEventListener('click', onCaptureTarget)
+    btnClear.addEventListener('click', clearTarget)
+    inputFile.addEventListener('change', onFileSelected)
+
+    setStatus('Pronto — espelho 3D ativo. Capture um rosto-alvo para trocar.')
+    stage.renderer.setAnimationLoop(tick)
+  } catch (err) {
+    console.error(err)
+    setStatus(describeError(err), true)
+  }
+}
+
+function describeError(err) {
+  const name = err?.name ?? ''
+  if (name === 'NotAllowedError') {
+    return 'Acesso à webcam negado. Libere a câmera nas permissões do navegador e recarregue.'
+  }
+  if (name === 'NotFoundError') {
+    return 'Nenhuma webcam encontrada neste computador.'
+  }
+  return `Falha ao inicializar: ${err?.message ?? err}`
+}
+
+/* ------------------------------------------------------------------ *
+ *  Laco principal                                                      *
+ * ------------------------------------------------------------------ */
+
+function tick() {
+  stats.begin()
+  state.frame++
+
+  const frameCanvas = capture.grabFrame()
+  if (frameCanvas) {
+    stage.markBackgroundDirty()
+
+    // A inferencia e assincrona e mais lenta que a renderizacao. Disparamos
+    // sem await e deixamos a cena continuar a 60 FPS; a malha e atualizada
+    // quando o resultado chega.
+    if (!state.inferring && state.frame % params.inferEvery === 0) {
+      state.inferring = true
+      processFrame()
+        .catch((err) => console.error('[pipeline]', err))
+        .finally(() => {
+          state.inferring = false
+        })
+    }
+  }
+
+  stage.render()
+  stats.end()
+
+  if (state.frame % 30 === 0) updateMetrics()
+}
+
+async function processFrame() {
+  const imageData = capture.getImageData()
+  const points = await model.estimate(capture.canvas)
+
+  if (!points) {
+    // Tolera perdas curtas de deteccao antes de esconder a malha.
+    if (state.frame - state.lastFaceSeen > 30) faceMesh.onFaceLost()
+    return
+  }
+  state.lastFaceSeen = state.frame
+
+  // Topologia: calculada uma unica vez, na primeira deteccao.
+  if (!state.hasTopology) {
+    const indices = orientTriangles(delaunay(points), points)
+    faceMesh.setIndices(indices)
+    state.hasTopology = true
+    state.triangles = indices.length / 3
+  }
+
+  faceMesh.depthScale = params.depthScale
+  faceMesh.smoothing = params.smoothing
+  faceMesh.updateGeometry(points)
+  faceMesh.setVisible(true)
+
+  const sourceMask = buildFaceMask(points, ovalIndices, WORK_WIDTH, WORK_HEIGHT, params)
+  try {
+    if (state.target) {
+      updateSwapTexture(imageData, sourceMask)
+    } else {
+      updateMirrorTexture(imageData, sourceMask, points)
+    }
+  } finally {
+    // Sem este delete o heap do WebAssembly cresce ate travar o navegador.
+    sourceMask.delete()
+  }
+}
+
+/**
+ * Modo espelho (sem alvo): a malha mostra o proprio rosto do usuario.
+ * Barato — nao envolve conversao de espaco de cor.
+ */
+function updateMirrorTexture(imageData, sourceMask, points) {
+  texCtx.putImageData(imageData, 0, 0)
+  applyMaskToAlpha(texCanvas, sourceMask)
+  faceMesh.setUV(points)
+  faceMesh.markTextureDirty()
+
+  if (params.showDebug) {
+    showMask(sourceMask, dbgMask)
+    drawToDebug(texCanvas, dbgTexture)
+  }
+  applyLighting(imageData, sourceMask)
+}
+
+/**
+ * Modo troca: a textura vem do rosto-alvo, corrigida para a iluminacao atual
+ * do usuario. E a operacao cara do pipeline, entao roda a cada N frames.
+ */
+function updateSwapTexture(imageData, sourceMask) {
+  if (state.frame % params.textureEvery !== 0) return
+
+  const target = state.target
+  // A mascara do alvo e reconstruida aqui para refletir, sem atraso, qualquer
+  // mudanca nos parametros de morfologia feita pela UI.
+  const targetMask = buildFaceMask(
+    target.points,
+    ovalIndices,
+    WORK_WIDTH,
+    WORK_HEIGHT,
+    params
+  )
+  try {
+    transferColor(target.imageData, imageData, targetMask, sourceMask, texCanvas, params)
+    applyMaskToAlpha(texCanvas, targetMask)
+    faceMesh.markTextureDirty()
+
+    if (params.showDebug) {
+      showMask(targetMask, dbgMask)
+      drawToDebug(texCanvas, dbgTexture)
+    }
+  } finally {
+    targetMask.delete()
+  }
+
+  applyLighting(imageData, sourceMask)
+}
+
+function applyLighting(imageData, sourceMask) {
+  const light = estimateLighting(imageData, sourceMask)
+  stage.applyEstimatedLighting(light, {
+    enabled: params.lightingFromImage,
+    boost: params.lightBoost,
+  })
+  state.light = light
+}
+
+function updateMetrics() {
+  const mem = model.memory()
+  const mode = state.target ? 'troca' : 'espelho'
+  const lit = state.light ? ` · luz ${(state.light.intensity * 100).toFixed(0)}%` : ''
+  setMetrics(
+    `${mode} · ${state.triangles} triângulos · ${mem.numTensors} tensores · ${model.backend}${lit}`
+  )
+}
+
+/* ------------------------------------------------------------------ *
+ *  Rosto-alvo                                                          *
+ * ------------------------------------------------------------------ */
+
+async function onCaptureTarget() {
+  const snap = capture.snapshot()
+  await setTarget(snap, 'webcam')
+}
+
+async function onFileSelected(event) {
+  const file = event.target.files?.[0]
+  if (!file) return
+  try {
+    const canvas = await imageFileToCanvas(file)
+    await setTarget(canvas, 'arquivo')
+  } catch (err) {
+    console.error(err)
+    setStatus('Não consegui ler essa imagem.', true)
+  } finally {
+    event.target.value = ''
+  }
+}
+
+async function setTarget(canvas, origin) {
+  setStatus('Detectando rosto na imagem-alvo…')
+  const points = await model.estimate(canvas)
+
+  if (!points) {
+    setStatus(
+      'Nenhum rosto encontrado nessa imagem. Tente com o rosto mais centralizado e bem iluminado.',
+      true
+    )
+    return
+  }
+
+  const imageData = canvas.getContext('2d', { willReadFrequently: true })
+    .getImageData(0, 0, WORK_WIDTH, WORK_HEIGHT)
+
+  state.target = { canvas, imageData, points }
+
+  // A partir daqui cada vertice da malha do usuario busca sua cor no ponto
+  // correspondente do rosto-alvo. E a troca propriamente dita.
+  faceMesh.setUV(points)
+
+  drawToDebug(canvas, dbgTarget)
+  btnClear.disabled = false
+  setStatus(`Rosto-alvo definido (${origin}). Mexa a cabeça — a malha é sua, a cara é dele.`)
+}
+
+function clearTarget() {
+  state.target = null
+  btnClear.disabled = true
+  const ctx = dbgTarget.getContext('2d')
+  ctx.clearRect(0, 0, dbgTarget.width, dbgTarget.height)
+  setStatus('Alvo removido — de volta ao espelho 3D.')
+}
+
+/* ------------------------------------------------------------------ *
+ *  Limpeza                                                             *
+ * ------------------------------------------------------------------ */
+
+window.addEventListener('beforeunload', () => {
+  capture.stop()
+  model.dispose()
+  faceMesh?.dispose()
+  stage?.dispose()
+})
+
+init()
