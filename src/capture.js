@@ -19,6 +19,11 @@ export class Capture {
     this.stream = null
     this.mirrored = true
 
+    // Fonte alternativa: quando definida, substitui a webcam como entrada do
+    // pipeline. Permite que a aplicacao continue utilizavel num computador sem
+    // camera (ou com a permissao negada) e e o que torna o autoteste possivel.
+    this.stillSource = null
+
     // Canvas de trabalho: todo frame da webcam passa por aqui antes de ir
     // para o OpenCV ou para o modelo.
     this.canvas = document.createElement('canvas')
@@ -45,8 +50,23 @@ export class Capture {
     return this.video
   }
 
+  /** Passa a alimentar o pipeline com uma imagem fixa em vez da webcam. */
+  useStillImage(source) {
+    this.stillSource = source
+  }
+
+  /** Volta a usar a webcam como entrada. */
+  useCamera() {
+    this.stillSource = null
+  }
+
+  get isStill() {
+    return this.stillSource !== null
+  }
+
   /** true quando ha um frame novo pronto para ser lido. */
   get isReady() {
+    if (this.stillSource) return true
     return this.video.readyState >= 2 && this.video.videoWidth > 0
   }
 
@@ -56,6 +76,13 @@ export class Capture {
    */
   grabFrame() {
     if (!this.isReady) return null
+
+    if (this.stillSource) {
+      // A imagem fixa ja vem no tamanho do canvas de trabalho e nao e
+      // espelhada: ela representa uma foto, nao um reflexo.
+      this.ctx.drawImage(this.stillSource, 0, 0, WORK_WIDTH, WORK_HEIGHT)
+      return this.canvas
+    }
 
     const vw = this.video.videoWidth
     const vh = this.video.videoHeight

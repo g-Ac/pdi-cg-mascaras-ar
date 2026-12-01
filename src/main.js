@@ -108,9 +108,9 @@ async function init() {
     await Promise.all([loadOpenCV(), model.load()])
     ovalIndices = getFaceOvalIndices()
 
-    setStatus('Pedindo acesso à webcam…')
-    await capture.start()
-
+    // A cena e montada ANTES de pedir a camera. Se a permissao for negada ou
+    // o computador nao tiver webcam, a aplicacao continua de pe e pode ser
+    // usada com fotos carregadas de arquivo — em vez de ficar numa tela vazia.
     setStatus('Montando a cena 3D…')
     stage = new Stage(appEl, capture.canvas)
     faceMesh = new FaceSwapMesh(WORK_WIDTH, WORK_HEIGHT, NUM_LANDMARKS)
@@ -126,13 +126,24 @@ async function init() {
       onDebug: (v) => debugPanel.classList.toggle('hidden', !v),
     })
 
-    btnCapture.disabled = false
     btnCapture.addEventListener('click', onCaptureTarget)
     btnClear.addEventListener('click', clearTarget)
     inputFile.addEventListener('change', onFileSelected)
 
-    setStatus('Pronto — espelho 3D ativo. Capture um rosto-alvo para trocar.')
     stage.renderer.setAnimationLoop(tick)
+
+    // Webcam por ultimo, e sem derrubar o resto se falhar.
+    setStatus('Pedindo acesso à webcam…')
+    try {
+      await capture.start()
+      state.hasCamera = true
+      btnCapture.disabled = false
+      setStatus('Pronto — espelho 3D ativo. Capture um rosto-alvo para trocar.')
+    } catch (camErr) {
+      console.warn('[webcam]', camErr)
+      state.hasCamera = false
+      setStatus(`${describeError(camErr)} Você ainda pode usar "Carregar foto".`, true)
+    }
   } catch (err) {
     console.error(err)
     setStatus(describeError(err), true)
@@ -300,7 +311,17 @@ async function onFileSelected(event) {
   if (!file) return
   try {
     const canvas = await imageFileToCanvas(file)
-    await setTarget(canvas, 'arquivo')
+    if (state.hasCamera) {
+      await setTarget(canvas, 'arquivo')
+    } else {
+      // Sem webcam a foto assume o papel da camera: vira a imagem de entrada
+      // do pipeline. Capturar o alvo e carregar outra foto produz a troca.
+      capture.useStillImage(canvas)
+      btnCapture.disabled = false
+      setStatus(
+        'Foto carregada como entrada. Use "Capturar rosto-alvo" e carregue outra foto para trocar.'
+      )
+    }
   } catch (err) {
     console.error(err)
     setStatus('Não consegui ler essa imagem.', true)
@@ -354,4 +375,58 @@ window.addEventListener('beforeunload', () => {
   stage?.dispose()
 })
 
-init()
+/* ------------------------------------------------------------------ *
+ *  Autoteste (?selftest)                                               *
+ * ------------------------------------------------------------------ */
+
+/**
+ * Executa o pipeline com landmarks sinteticos e uma textura de orientacao,
+ * sem depender de webcam. Serve para validar geometria, PDI e mapeamento de
+ * textura — e para conferir que nada regrediu antes da apresentacao.
+ */
+async function initSelfTest() {
+  try {
+    setStatus('Executando autoteste…')
+    const mod = await import('./selftest.js')
+    const { results, points, indices } = await mod.runSelfTest()
+
+    const texCanvas = mod.orientationTexture()
+    stage = new Stage(appEl, texCanvas)
+    stage.backdrop.visible = false
+
+    faceMesh = new FaceSwapMesh(WORK_WIDTH, WORK_HEIGHT, NUM_LANDMARKS)
+    faceMesh.setIndices(indices)
+    faceMesh.setUV(points)
+    faceMesh.setTexture(texCanvas)
+    faceMesh.addTo(stage.scene)
+    faceMesh.smoothing = 0
+    faceMesh.updateGeometry(points)
+    faceMesh.setVisible(true)
+    faceMesh.markTextureDirty()
+
+    stats = createStats()
+    stage.renderer.setAnimationLoop(() => {
+      stats.begin()
+      stage.render()
+      stats.end()
+    })
+
+    const failed = mod.renderReport(results)
+    setMetrics(`${indices.length / 3} triângulos sintéticos`)
+    setStatus(
+      failed > 0
+        ? `Autoteste: ${failed} verificação(ões) falharam`
+        : 'Autoteste: todas as verificações passaram',
+      failed > 0
+    )
+  } catch (err) {
+    console.error(err)
+    setStatus(`Autoteste falhou: ${err?.message ?? err}`, true)
+  }
+}
+
+if (new URLSearchParams(location.search).has('selftest')) {
+  initSelfTest()
+} else {
+  init()
+}

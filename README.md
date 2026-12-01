@@ -41,6 +41,18 @@ npm run preview   # serve a build de produção
 4. Arraste com o mouse para orbitar a câmera e ver a malha de perfil.
 5. Ajuste os parâmetros de PDI no painel à direita e observe o efeito em tempo real.
 
+## Autoteste
+
+Abra `http://localhost:5173/?selftest` para rodar o pipeline com landmarks
+sintéticos e uma textura de orientação, **sem precisar de webcam**. Verifica a
+triangulação, as operações de PDI, a estimativa de iluminação e o mapeamento
+de textura da malha 3D, e mostra um relatório na tela.
+
+Serve para conferir que nada regrediu antes da apresentação e para validar o
+projeto num computador sem câmera. Na textura de teste, `TOPO`/`BASE` e
+`ESQ`/`DIR` devem aparecer nas posições correspondentes da malha — se algum
+estiver trocado, o mapeamento UV regrediu.
+
 ## Pipeline
 
 ```
