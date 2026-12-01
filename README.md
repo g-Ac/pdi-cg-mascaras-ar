@@ -126,6 +126,13 @@ Implementamos Bowyer-Watson: roda uma vez, fora do laço de renderização.
 feita por máscara com erosão + feather gaussiano aplicada ao canal alfa, o que
 no caso da malha 3D produz resultado equivalente.
 
+**Modelos servidos localmente.** Por padrão o pacote baixa os pesos de
+`tfhub.dev` em tempo de execução — o que levava **14,7 s** no primeiro
+carregamento e deixaria a aplicação inoperante num laboratório sem internet ou
+atrás de um proxy. Os pesos (1,85 MB) estão em `public/models/` e carregam em
+**103 ms**. O código cai de volta para o tfhub se os arquivos locais faltarem,
+e a barra de status mostra qual origem foi usada.
+
 **Desempenho.** PDI e inferência rodam a 320×240; a renderização 3D usa a
 resolução cheia da tela. A inferência acontece a cada N frames e a
 transferência de cor (operação mais cara) a cada M frames — ambos ajustáveis

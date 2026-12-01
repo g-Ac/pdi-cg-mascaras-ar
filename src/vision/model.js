@@ -16,10 +16,33 @@ import * as faceLandmarksDetection from '@tensorflow-models/face-landmarks-detec
  *  calculada uma vez continue valida em todos os frames. */
 export const NUM_LANDMARKS = 468
 
+/**
+ * Pesos servidos pela propria aplicacao (public/models/).
+ *
+ * Por padrao o pacote busca os modelos em tfhub.dev em tempo de execucao. Num
+ * laboratorio sem internet — ou atras de um proxy — a aplicacao simplesmente
+ * nao carregaria. Com os pesos locais (1,85 MB) ela funciona offline e abre
+ * em milissegundos em vez de segundos.
+ */
+const LOCAL_MODELS = {
+  landmarkModelUrl: `${import.meta.env.BASE_URL}models/face_mesh/model.json`,
+  detectorModelUrl: `${import.meta.env.BASE_URL}models/face_detection/model.json`,
+}
+
+/** Origem oficial, usada so se os arquivos locais faltarem. */
+const REMOTE_MODELS = {
+  landmarkModelUrl:
+    'https://tfhub.dev/mediapipe/tfjs-model/face_landmarks_detection/face_mesh/1/model.json?tfjs-format=file',
+  detectorModelUrl:
+    'https://tfhub.dev/mediapipe/tfjs-model/face_detection/short/1/model.json?tfjs-format=file',
+}
+
 export class FaceModel {
   constructor() {
     this.detector = null
     this.backend = null
+    /** 'local' ou 'remoto' — exibido na UI. */
+    this.modelSource = null
   }
 
   async load() {
@@ -33,15 +56,27 @@ export class FaceModel {
     await tf.ready()
     this.backend = tf.getBackend()
 
-    this.detector = await faceLandmarksDetection.createDetector(
+    try {
+      this.detector = await this._createDetector(LOCAL_MODELS)
+      this.modelSource = 'local'
+    } catch (err) {
+      console.warn('[model] pesos locais indisponíveis, tentando tfhub.dev:', err?.message ?? err)
+      this.detector = await this._createDetector(REMOTE_MODELS)
+      this.modelSource = 'remoto'
+    }
+    return this
+  }
+
+  _createDetector(urls) {
+    return faceLandmarksDetection.createDetector(
       faceLandmarksDetection.SupportedModels.MediaPipeFaceMesh,
       {
         runtime: 'tfjs',
         refineLandmarks: false, // true acrescenta 10 pontos de iris e muda a topologia
         maxFaces: 1,
+        ...urls,
       }
     )
-    return this
   }
 
   /**

@@ -293,7 +293,8 @@ function updateMetrics() {
   const mode = state.target ? 'troca' : 'espelho'
   const lit = state.light ? ` · luz ${(state.light.intensity * 100).toFixed(0)}%` : ''
   setMetrics(
-    `${mode} · ${state.triangles} triângulos · ${mem.numTensors} tensores · ${model.backend}${lit}`
+    `${mode} · ${state.triangles} triângulos · ${mem.numTensors} tensores · ` +
+      `${model.backend} · modelo ${model.modelSource}${lit}`
   )
 }
 
