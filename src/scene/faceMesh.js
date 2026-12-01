@@ -24,9 +24,10 @@ export class FaceSwapMesh {
     this.height = height
     this.count = count
 
-    // Escala que leva pixels da imagem para unidades de mundo. 2.4 deixa o
-    // rosto com cerca de 2,4 unidades de largura, confortavel para a camera
-    // posicionada em z = 4.
+    // Escala que leva pixels da imagem para unidades de mundo. Quem manda e
+    // Stage.worldScaleForOverlay(), para que a malha caia exatamente sobre o
+    // rosto do plano de fundo; este valor so vale como default caso a malha
+    // seja usada fora de uma cena com fundo.
     this.worldScale = 2.4 / width
     this.depthScale = 1.0
     this.smoothing = 0.55 // 0 = sem suavizacao, 1 = congelado

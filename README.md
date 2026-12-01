@@ -33,20 +33,24 @@ npm run preview   # serve a build de produção
 ## Como usar
 
 1. Autorize o acesso à webcam. A aplicação inicia em **modo espelho**: a malha
-   3D mostra o seu próprio rosto.
+   3D é construída sobre o seu rosto e cai **exatamente sobre ele** na imagem.
+   Ligue **Mostrar malha** no painel, ou arraste com o mouse, para confirmar
+   que ela está ali.
 2. Clique em **Capturar rosto-alvo da webcam** (ou **Carregar foto**) para
    definir o rosto que será vestido.
 3. A malha continua sendo a sua — os movimentos, a expressão, o ângulo da
    cabeça. A aparência passa a ser a do alvo.
-4. Arraste com o mouse para orbitar a câmera e ver a malha de perfil.
+4. Arraste com o mouse para orbitar a câmera e ver a malha de perfil,
+   descolada do vídeo.
 5. Ajuste os parâmetros de PDI no painel à direita e observe o efeito em tempo real.
 
 ## Autoteste
 
 Abra `http://localhost:5173/?selftest` para rodar o pipeline com landmarks
-sintéticos e uma textura de orientação, **sem precisar de webcam**. Verifica a
-triangulação, as operações de PDI, a estimativa de iluminação e o mapeamento
-de textura da malha 3D, e mostra um relatório na tela.
+sintéticos e uma textura de orientação, **sem precisar de webcam**. São nove
+verificações — triangulação, operações de PDI, estimativa de iluminação,
+mapeamento de textura e registro da malha sobre o fundo — com relatório na
+tela.
 
 Serve para conferir que nada regrediu antes da apresentação e para validar o
 projeto num computador sem câmera. Na textura de teste, `TOPO`/`BASE` e
@@ -132,6 +136,17 @@ carregamento e deixaria a aplicação inoperante num laboratório sem internet o
 atrás de um proxy. Os pesos (1,85 MB) estão em `public/models/` e carregam em
 **103 ms**. O código cai de volta para o tfhub se os arquivos locais faltarem,
 e a barra de status mostra qual origem foi usada.
+
+**Registro da malha sobre a imagem.** A malha vive no plano `z = 0` e o fundo
+com o frame da webcam em `z = -2.5`. Como a projeção é perspectiva, aplicar a
+mesma escala nos dois faz a malha aparecer com cerca de **49%** do tamanho do
+rosto filmado — duas caras na tela. `Stage.worldScaleForOverlay()` corrige
+pela razão entre as distâncias à câmera, e o autoteste projeta pontos
+equivalentes nos dois planos para garantir que continuam coincidindo.
+
+Com **Escala de profundidade** em 0 a sobreposição vira um filtro 2D perfeito;
+em 1 a geometria 3D aparece. Deslizar entre os dois mostra exatamente o que a
+malha tridimensional acrescenta.
 
 **Desempenho.** PDI e inferência rodam a 320×240; a renderização 3D usa a
 resolução cheia da tela. A inferência acontece a cada N frames e a

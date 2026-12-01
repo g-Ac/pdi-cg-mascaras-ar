@@ -114,6 +114,9 @@ async function init() {
     setStatus('Montando a cena 3D…')
     stage = new Stage(appEl, capture.canvas)
     faceMesh = new FaceSwapMesh(WORK_WIDTH, WORK_HEIGHT, NUM_LANDMARKS)
+    // Registro da malha sobre o rosto filmado. Sem isto ela sai com metade do
+    // tamanho do fundo e aparecem dois rostos na tela.
+    faceMesh.worldScale = stage.worldScaleForOverlay(WORK_WIDTH)
     faceMesh.setTexture(texCanvas)
     faceMesh.addTo(stage.scene)
 
@@ -396,6 +399,7 @@ async function initSelfTest() {
     stage.backdrop.visible = false
 
     faceMesh = new FaceSwapMesh(WORK_WIDTH, WORK_HEIGHT, NUM_LANDMARKS)
+    faceMesh.worldScale = stage.worldScaleForOverlay(WORK_WIDTH)
     faceMesh.setIndices(indices)
     faceMesh.setUV(points)
     faceMesh.setTexture(texCanvas)
@@ -404,6 +408,17 @@ async function initSelfTest() {
     faceMesh.updateGeometry(points)
     faceMesh.setVisible(true)
     faceMesh.markTextureDirty()
+
+    // Esta verificacao precisa da cena montada: a malha tem de cair
+    // exatamente sobre o rosto do plano de fundo.
+    mod.checkOverlayRegistration(stage, faceMesh)
+
+    // Afasta a camera para caber a malha de teste. Os landmarks sinteticos
+    // cobrem quase todo o quadro — um rosto real ocupa bem menos — e na
+    // escala de registro isso nao caberia na tela. Feito DEPOIS da
+    // verificacao acima, que mede o registro na pose inicial da camera.
+    stage.camera.position.z = 7
+    stage.controls.update()
 
     stats = createStats()
     stage.renderer.setAnimationLoop(() => {

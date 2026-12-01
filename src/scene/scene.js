@@ -15,6 +15,19 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 
+/** Posicao inicial da camera. A malha do rosto vive em torno do plano z = 0. */
+const CAMERA_Z = 4
+
+/**
+ * Plano de fundo com o frame da webcam.
+ *
+ * A proporcao 8x6 e a mesma do canvas de trabalho (320x240), entao a imagem
+ * aparece sem distorcao e um unico fator de escala serve para os dois eixos.
+ */
+const BACKDROP_WIDTH = 8
+const BACKDROP_HEIGHT = 6
+const BACKDROP_Z = -2.5
+
 export class Stage {
   constructor(container, backgroundCanvas) {
     this.scene = new THREE.Scene()
@@ -26,7 +39,7 @@ export class Stage {
       0.1,
       100
     )
-    this.camera.position.set(0, 0, 4)
+    this.camera.position.set(0, 0, CAMERA_Z)
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false })
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
@@ -58,13 +71,13 @@ export class Stage {
     // --- Plano de fundo com textura dinamica da webcam ----------------
     this.backgroundTexture = new THREE.CanvasTexture(backgroundCanvas)
     this.backgroundTexture.colorSpace = THREE.SRGBColorSpace
-    const bgGeometry = new THREE.PlaneGeometry(8, 6)
+    const bgGeometry = new THREE.PlaneGeometry(BACKDROP_WIDTH, BACKDROP_HEIGHT)
     const bgMaterial = new THREE.MeshBasicMaterial({
       map: this.backgroundTexture,
       toneMapped: false,
     })
     this.backdrop = new THREE.Mesh(bgGeometry, bgMaterial)
-    this.backdrop.position.set(0, 0, -2.5)
+    this.backdrop.position.set(0, 0, BACKDROP_Z)
     this.scene.add(this.backdrop)
 
     // Chao sutil, para dar referencia espacial ao orbitar.
@@ -75,6 +88,30 @@ export class Stage {
 
     this._onResize = this._onResize.bind(this)
     window.addEventListener('resize', this._onResize)
+  }
+
+  /**
+   * Escala que faz a malha 3D cair exatamente sobre o rosto filmado no fundo.
+   *
+   * Os dois estao em planos diferentes: o fundo em z = -2.5 e a malha em torno
+   * de z = 0. Como a projecao e perspectiva, o mesmo tamanho em unidades de
+   * mundo aparece maior no plano mais proximo da camera — por isso a razao
+   * entre as duas distancias entra na conta.
+   *
+   * Sem essa correcao a malha sai com cerca de metade do tamanho do rosto do
+   * fundo e o usuario ve dois rostos na tela.
+   *
+   * Usa CAMERA_Z, e nao a posicao atual da camera, de proposito: o registro e
+   * calculado uma vez, para a pose inicial. Ao orbitar, a malha se descola do
+   * fundo — que e justamente o que mostra que ela e um objeto 3D de verdade.
+   *
+   * @param {number} workWidth largura em pixels do canvas de trabalho
+   * @returns {number} unidades de mundo por pixel do canvas de trabalho
+   */
+  worldScaleForOverlay(workWidth) {
+    const unitsPerPixel = BACKDROP_WIDTH / workWidth
+    const perspective = CAMERA_Z / (CAMERA_Z - BACKDROP_Z)
+    return unitsPerPixel * perspective
   }
 
   _onResize() {
